@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model — Splitly (Web + Android)
+// Assumed Data Model - Splitly (Web + Android)
 // ===============================================================
 // /users/{uid}:
 //   uid (== uid, immutable), name, email, upiId, avatarBg, initials,

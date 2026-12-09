@@ -88,6 +88,7 @@ export function GroupsView({
   const [joinGroupOpen, setJoinGroupOpen] = useState(false);
   const [joinCode, setJoinCode] = useState('');
   const [joining, setJoining] = useState(false);
+  const [creatingGroup, setCreatingGroup] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const [ngName, setNgName] = useState('');
@@ -200,22 +201,30 @@ export function GroupsView({
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ngName.trim()) return;
-    const selectedIds = Array.from(new Set([currentUserId, ...ngMembers]));
-    const created = await addGroup({
-      name: ngName.trim(),
-      type: ngType,
-      emoji: ngType === 'Trip Group' ? '✈️' : ngType === 'Home & Flat' ? '🏠' : '🎉',
-      coverPreset: ngType === 'Trip Group' ? 'goa-beach' : ngType === 'Home & Flat' ? 'city-flat' : 'mountain-trip',
-      memberIds: selectedIds,
-      budget: Math.max(500, Number(ngBudget) || 10000),
-      simplifyDebts: true,
-      defaultSplitMode: 'percentage',
-    });
-    onSelectGroup(created.id);
-    setNewGroupOpen(false);
-    setNgName('');
-    toast.success(`Group "${created.name}" synced! Invite code: ${created.inviteCode ?? ''}`);
+    if (!ngName.trim() || creatingGroup) return;
+    setCreatingGroup(true);
+    try {
+      const selectedIds = Array.from(new Set([currentUserId, ...ngMembers]));
+      const created = await addGroup({
+        name: ngName.trim(),
+        type: ngType,
+        emoji: ngType === 'Trip Group' ? '✈️' : ngType === 'Home & Flat' ? '🏠' : '🎉',
+        coverPreset: ngType === 'Trip Group' ? 'goa-beach' : ngType === 'Home & Flat' ? 'city-flat' : 'mountain-trip',
+        memberIds: selectedIds,
+        budget: Math.max(1, Number(ngBudget) || 10000),
+        simplifyDebts: true,
+        defaultSplitMode: 'percentage',
+      });
+      onSelectGroup(created.id);
+      setNewGroupOpen(false);
+      setNgName('');
+      toast.success(`Group "${created.name}" synced! Invite code: ${created.inviteCode ?? ''}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not create group';
+      toast.error(`Create group failed: ${msg}`);
+    } finally {
+      setCreatingGroup(false);
+    }
   };
 
   const handleJoinGroup = async (e: React.FormEvent) => {
@@ -319,7 +328,7 @@ export function GroupsView({
             </select>
             <input
               type="number"
-              min={500}
+              min={1}
               value={ngBudget}
               onChange={(e) => setNgBudget(e.target.value)}
               placeholder="Budget ₹"
@@ -377,9 +386,10 @@ export function GroupsView({
           </div>
           <button
             type="submit"
-            className="w-full py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-bold cursor-pointer"
+            disabled={creatingGroup}
+            className="w-full py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
           >
-            Create Group
+            {creatingGroup ? 'Creating...' : 'Create Group'}
           </button>
         </form>
       </div>

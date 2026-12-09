@@ -1,0 +1,302 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Splitly (Web + Android)
+// ===============================================================
+// /users/{uid}:
+//   uid (== uid, immutable), name, email, upiId, avatarBg, initials,
+//   defaultCurrency, createdAt (immutable), updatedAt.
+//   Access: signed-in get (no list); owner create/update/delete.
+// /users/{uid}/friends/{friendId}:
+//   id (== friendId, immutable), name, email, upiId, avatarBg, initials, createdAt (immutable).
+//   Access: owner read/create/update/delete.
+// /groups/{groupId}:
+//   id (== groupId, immutable), name, type, emoji, coverPreset, customCoverUrl?,
+//   ownerId (immutable, in memberUids), memberUids (list), members (list),
+//   budget (>= 0), simplifyDebts (bool), defaultSplitMode, defaultPercentages?,
+//   createdAt (immutable), updatedAt?.
+//   Access: member read/update; creator create; owner delete.
+// /groups/{groupId}/expenses/{expenseId}:
+//   id?, groupId?, title, category, originalAmount, currency, amountInr, date,
+//   payers, splitMode, splits, items?, taxPercent?, tipAmount?, receiptDataUrl?,
+//   notes?, recurrence, locked?, deleted?, comments, createdBy (immutable),
+//   createdAt (immutable), updatedAt?.
+//   Access: group member CRUD; if locked==true, deny delete and only allow
+//   toggling locked or appending comments.
+// /groups/{groupId}/settlements/{settlementId}:
+//   id?, groupId?, fromMemberId (!= toMemberId), toMemberId, amountInr, method,
+//   note?, date, createdBy, createdAt.
+//   Access: group member read/create; creator delete; update denied.
+// /groups/{groupId}/messages/{messageId}:
+//   id?, groupId?, senderId (immutable), text?, expenseId? (immutable), poll?,
+//   reactions, createdAt (immutable), updatedAt?.
+//   Access: group member read/create/update (non-senders: reactions & poll votes only);
+//   sender delete.
+// /groups/{groupId}/activities/{activityId}:
+//   id?, groupId?, type, expenseId?, title, subtitle, amountDelta?, actorId?,
+//   createdBy?, createdAt.
+//   Access: group member read/create (append-only).
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- Core Helpers ---
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStr(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function isOptStr(d, k, maxLen) {
+      return !(k in d) || d[k] == null || (d[k] is string && d[k].size() <= maxLen);
+    }
+
+    function isNum(v, minVal, maxVal) {
+      return (v is int || v is float) && v >= minVal && v <= maxVal;
+    }
+
+    function isGroupMember(groupId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/groups/$(groupId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
+    }
+
+    function isGroupMemberAfter(groupId) {
+      return isAuthenticated() &&
+        existsAfter(/databases/$(database)/documents/groups/$(groupId)) &&
+        request.auth.uid in getAfter(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
+    }
+
+    // --- Domain Validators (Called in BOTH create and update) ---
+    function isValidUser(d, uid) {
+      return d.keys().hasAll(['uid', 'name', 'email', 'upiId', 'avatarBg', 'initials', 'defaultCurrency', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['uid', 'name', 'email', 'upiId', 'avatarBg', 'initials', 'defaultCurrency', 'createdAt', 'updatedAt']) &&
+        d.uid == uid && isStr(d.uid, 1, 128) &&
+        isStr(d.name, 1, 100) &&
+        isStr(d.email, 0, 254) &&
+        isStr(d.upiId, 0, 100) &&
+        isStr(d.avatarBg, 1, 32) &&
+        isStr(d.initials, 1, 4) &&
+        d.defaultCurrency in ['INR', 'USD', 'EUR', 'GBP', 'AED'] &&
+        isStr(d.createdAt, 10, 40) &&
+        isStr(d.updatedAt, 10, 40);
+    }
+
+    function isValidFriend(d, friendId) {
+      return d.keys().hasAll(['id', 'name', 'email', 'upiId', 'avatarBg', 'initials', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'name', 'email', 'upiId', 'avatarBg', 'initials', 'createdAt']) &&
+        d.id == friendId && isStr(d.id, 1, 128) &&
+        isStr(d.name, 1, 100) &&
+        isStr(d.email, 0, 254) &&
+        isStr(d.upiId, 0, 100) &&
+        isStr(d.avatarBg, 1, 32) &&
+        isStr(d.initials, 1, 4) &&
+        isStr(d.createdAt, 10, 40);
+    }
+
+    function isValidGroup(d, groupId) {
+      return d.keys().hasAll(['id', 'name', 'type', 'emoji', 'coverPreset', 'ownerId', 'memberUids', 'members', 'budget', 'simplifyDebts', 'defaultSplitMode', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'name', 'type', 'emoji', 'coverPreset', 'customCoverUrl', 'ownerId', 'memberUids', 'members', 'budget', 'simplifyDebts', 'defaultSplitMode', 'defaultPercentages', 'createdAt', 'updatedAt']) &&
+        d.id == groupId && isStr(d.id, 1, 128) &&
+        isStr(d.name, 1, 100) &&
+        d.type in ['Trip Group', 'Home & Flat', 'Friends', 'Couple', 'Event'] &&
+        isStr(d.emoji, 1, 16) &&
+        d.coverPreset in ['goa-beach', 'city-flat', 'mountain-trip', 'turf-night'] &&
+        isOptStr(d, 'customCoverUrl', 300000) &&
+        isStr(d.ownerId, 1, 128) &&
+        d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 50 &&
+        d.ownerId in d.memberUids &&
+        d.members is list && d.members.size() >= 1 && d.members.size() <= 50 &&
+        isNum(d.budget, 0, 1000000000) &&
+        d.simplifyDebts is bool &&
+        d.defaultSplitMode in ['equal', 'percentage', 'exact', 'shares', 'items'] &&
+        (!('defaultPercentages' in d) || d.defaultPercentages == null || (d.defaultPercentages is map && d.defaultPercentages.size() <= 50)) &&
+        isStr(d.createdAt, 10, 40) &&
+        isOptStr(d, 'updatedAt', 40);
+    }
+
+    function isExpenseLocked(d) {
+      return 'locked' in d && d.locked == true;
+    }
+
+    function isValidExpense(d, groupId, expenseId) {
+      return d.keys().hasAll(['title', 'category', 'originalAmount', 'currency', 'amountInr', 'date', 'payers', 'splitMode', 'splits', 'recurrence', 'comments', 'createdBy', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'groupId', 'title', 'category', 'originalAmount', 'currency', 'amountInr', 'date', 'payers', 'splitMode', 'splits', 'items', 'taxPercent', 'tipAmount', 'receiptDataUrl', 'notes', 'recurrence', 'locked', 'deleted', 'comments', 'createdBy', 'createdAt', 'updatedAt']) &&
+        (!('id' in d) || d.id == expenseId) &&
+        (!('groupId' in d) || d.groupId == groupId) &&
+        isStr(d.title, 1, 200) &&
+        d.category in ['Food & Dining', 'Travel', 'Stay & Rent', 'Shopping', 'Entertainment', 'Utilities', 'Other'] &&
+        isNum(d.originalAmount, 0.01, 1000000000) &&
+        d.currency in ['INR', 'USD', 'EUR', 'GBP', 'AED'] &&
+        isNum(d.amountInr, 0.01, 1000000000) &&
+        isStr(d.date, 10, 40) &&
+        d.payers is list && d.payers.size() >= 1 && d.payers.size() <= 50 &&
+        d.splitMode in ['equal', 'percentage', 'exact', 'shares', 'items'] &&
+        d.splits is list && d.splits.size() >= 1 && d.splits.size() <= 50 &&
+        (!('items' in d) || d.items == null || (d.items is list && d.items.size() <= 100)) &&
+        (!('taxPercent' in d) || d.taxPercent == null || isNum(d.taxPercent, 0, 100)) &&
+        (!('tipAmount' in d) || d.tipAmount == null || isNum(d.tipAmount, 0, 1000000000)) &&
+        isOptStr(d, 'receiptDataUrl', 500000) &&
+        isOptStr(d, 'notes', 1000) &&
+        d.recurrence in ['none', 'weekly', 'monthly', 'yearly'] &&
+        (!('locked' in d) || d.locked == null || d.locked is bool) &&
+        (!('deleted' in d) || d.deleted == null || d.deleted is bool) &&
+        d.comments is list && d.comments.size() <= 200 &&
+        isStr(d.createdBy, 1, 128) &&
+        isStr(d.createdAt, 10, 40) &&
+        isOptStr(d, 'updatedAt', 40);
+    }
+
+    function isValidSettlement(d, groupId, settlementId) {
+      return d.keys().hasAll(['fromMemberId', 'toMemberId', 'amountInr', 'method', 'date', 'createdBy', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'groupId', 'fromMemberId', 'toMemberId', 'amountInr', 'method', 'note', 'date', 'createdBy', 'createdAt']) &&
+        (!('id' in d) || d.id == settlementId) &&
+        (!('groupId' in d) || d.groupId == groupId) &&
+        isStr(d.fromMemberId, 1, 128) &&
+        isStr(d.toMemberId, 1, 128) &&
+        d.fromMemberId != d.toMemberId &&
+        isNum(d.amountInr, 0.01, 1000000000) &&
+        d.method in ['UPI', 'Cash', 'Bank Transfer', 'Card'] &&
+        isOptStr(d, 'note', 500) &&
+        isStr(d.date, 10, 40) &&
+        isStr(d.createdBy, 1, 128) &&
+        isStr(d.createdAt, 10, 40);
+    }
+
+    function isValidMessage(d, groupId, messageId) {
+      return d.keys().hasAll(['senderId', 'reactions', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'groupId', 'senderId', 'text', 'expenseId', 'poll', 'reactions', 'createdAt', 'updatedAt']) &&
+        (!('id' in d) || d.id == messageId) &&
+        (!('groupId' in d) || d.groupId == groupId) &&
+        isStr(d.senderId, 1, 128) &&
+        isOptStr(d, 'text', 2000) &&
+        isOptStr(d, 'expenseId', 128) &&
+        (!('poll' in d) || d.poll == null || (
+          d.poll is map &&
+          d.poll.keys().hasAll(['question', 'endsInLabel', 'options']) &&
+          isStr(d.poll.question, 1, 300) &&
+          isStr(d.poll.endsInLabel, 1, 64) &&
+          d.poll.options is list && d.poll.options.size() >= 2 && d.poll.options.size() <= 10
+        )) &&
+        d.reactions is list && d.reactions.size() <= 50 &&
+        isStr(d.createdAt, 10, 40) &&
+        isOptStr(d, 'updatedAt', 40);
+    }
+
+    function isValidActivity(d, groupId, activityId) {
+      return d.keys().hasAll(['type', 'title', 'subtitle', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'groupId', 'type', 'expenseId', 'title', 'subtitle', 'amountDelta', 'actorId', 'createdBy', 'createdAt']) &&
+        (!('id' in d) || d.id == activityId) &&
+        (!('groupId' in d) || d.groupId == groupId) &&
+        d.type in ['expense_added', 'expense_updated', 'expense_deleted', 'expense_restored', 'settlement', 'settlement_deleted', 'group_created', 'group_updated', 'member_added'] &&
+        isOptStr(d, 'expenseId', 128) &&
+        isStr(d.title, 1, 200) &&
+        isStr(d.subtitle, 0, 300) &&
+        (!('amountDelta' in d) || d.amountDelta == null || isNum(d.amountDelta, -1000000000, 1000000000)) &&
+        (!('actorId' in d) || d.actorId == null || d.actorId == request.auth.uid) &&
+        (!('createdBy' in d) || d.createdBy == null || d.createdBy == request.auth.uid) &&
+        isStr(d.createdAt, 10, 40);
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{uid} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isOwner(uid) && uidUnchanged() && isValidUser(request.resource.data, uid);
+      allow update: if isOwner(uid) && uidNotModified() && unchanged(['uid', 'createdAt']) && isValidUser(request.resource.data, uid);
+      allow delete: if isOwner(uid);
+
+      match /friends/{friendId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidFriend(request.resource.data, friendId);
+        allow update: if isOwner(uid) && unchanged(['id', 'createdAt']) && isValidFriend(request.resource.data, friendId);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    match /groups/{groupId} {
+      allow read: if isAuthenticated() && request.auth.uid in resource.data.memberUids;
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.auth.uid in request.resource.data.memberUids &&
+        isValidGroup(request.resource.data, groupId);
+      allow update: if isAuthenticated() &&
+        request.auth.uid in resource.data.memberUids &&
+        unchanged(['id', 'ownerId', 'createdAt']) &&
+        isValidGroup(request.resource.data, groupId);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      match /expenses/{expenseId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupMemberAfter(groupId) &&
+          request.resource.data.createdBy == request.auth.uid &&
+          isValidExpense(request.resource.data, groupId, expenseId);
+        allow update: if isGroupMember(groupId) &&
+          unchanged(['id', 'groupId', 'createdBy', 'createdAt']) &&
+          isValidExpense(request.resource.data, groupId, expenseId) &&
+          (!isExpenseLocked(resource.data) ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked', 'updatedAt']) ||
+            (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments', 'updatedAt']) &&
+              request.resource.data.comments.size() >= resource.data.comments.size()));
+        allow delete: if isGroupMember(groupId) && !isExpenseLocked(resource.data);
+      }
+
+      match /settlements/{settlementId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupMemberAfter(groupId) &&
+          request.resource.data.createdBy == request.auth.uid &&
+          isValidSettlement(request.resource.data, groupId, settlementId);
+        allow update: if false;
+        allow delete: if isGroupMember(groupId) && resource.data.createdBy == request.auth.uid;
+      }
+
+      match /messages/{messageId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupMemberAfter(groupId) &&
+          request.resource.data.senderId == request.auth.uid &&
+          isValidMessage(request.resource.data, groupId, messageId);
+        allow update: if isGroupMember(groupId) &&
+          unchanged(['id', 'groupId', 'senderId', 'expenseId', 'createdAt']) &&
+          isValidMessage(request.resource.data, groupId, messageId) &&
+          (request.auth.uid == resource.data.senderId ||
+            (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'poll', 'updatedAt']) &&
+              (!('poll' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                ('poll' in resource.data && resource.data.poll is map &&
+                  request.resource.data.poll.question == resource.data.poll.question &&
+                  request.resource.data.poll.endsInLabel == resource.data.poll.endsInLabel))));
+        allow delete: if isGroupMember(groupId) && resource.data.senderId == request.auth.uid;
+      }
+
+      match /activities/{activityId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupMemberAfter(groupId) &&
+          isValidActivity(request.resource.data, groupId, activityId);
+        allow update, delete: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

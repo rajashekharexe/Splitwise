@@ -1,0 +1,22 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "location": "asia-south1"
+  },
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "anonymous": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Splitly",
+        "supportEmail": "rajashekhar.exe@gmail.com",
+        "authorizedRedirectUris": [
+          "https://splitly-invictus-2026.firebaseapp.com/__/auth/handler",
+          "http://localhost:5174",
+          "http://localhost:5173"
+        ]
+      }
+    }
+  }
+}

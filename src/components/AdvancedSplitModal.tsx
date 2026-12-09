@@ -383,21 +383,73 @@ export function AdvancedSplitModal({ open, defaultGroupId, editExpense, onClose 
     reader.readAsDataURL(file);
   };
 
+  const updateMemberPercentage = (memberId: string, rawVal: number) => {
+    const val = round2(Math.max(0, Math.min(100, Number.isFinite(rawVal) ? rawVal : 0)));
+    const ids = groupMembers.map((m) => m.id);
+    const otherIds = ids.filter((id) => id !== memberId);
+    setPercentages((prev) => {
+      if (otherIds.length === 0) return { [memberId]: 100 };
+      const remaining = round2(100 - val);
+      const next: Record<string, number> = { [memberId]: val };
+      if (otherIds.length === 1) {
+        next[otherIds[0]] = remaining;
+        return next;
+      }
+      const otherSum = otherIds.reduce((s, id) => s + Math.max(0, prev[id] ?? 0), 0);
+      let assigned = 0;
+      otherIds.forEach((id, idx) => {
+        if (idx === otherIds.length - 1) {
+          next[id] = Math.max(0, round2(remaining - assigned));
+        } else {
+          const share =
+            otherSum > 0
+              ? round2((remaining * Math.max(0, prev[id] ?? 0)) / otherSum)
+              : round2(remaining / otherIds.length);
+          next[id] = share;
+          assigned = round2(assigned + share);
+        }
+      });
+      return next;
+    });
+  };
+
   const applyPreset = (preset: '25' | '33.33' | '50' | 'equal' | '50-30-20') => {
     const ids = groupMembers.map((m) => m.id);
+    if (ids.length === 0) return;
     const next: Record<string, number> = {};
-    if (preset === 'equal') {
-      const even = round2(100 / Math.max(1, ids.length));
+    if (ids.length === 1) {
+      next[ids[0]] = 100;
+    } else if (preset === 'equal') {
+      const even = round2(100 / ids.length);
       ids.forEach((id, i) => (next[id] = i === 0 ? round2(100 - even * (ids.length - 1)) : even));
     } else if (preset === '50-30-20') {
-      const weights = [50, 30, 20];
-      ids.forEach((id, i) => (next[id] = weights[i] ?? 0));
+      if (ids.length === 2) {
+        next[ids[0]] = 60;
+        next[ids[1]] = 40;
+      } else {
+        const weights = [50, 30, 20];
+        ids.forEach((id, i) => (next[id] = weights[i] ?? 0));
+      }
     } else if (preset === '50') {
       ids.forEach((id, i) => (next[id] = i < 2 ? 50 : 0));
     } else if (preset === '33.33') {
-      ids.forEach((id, i) => (next[id] = i === 0 ? 33.34 : i < 3 ? 33.33 : 0));
+      if (ids.length === 2) {
+        next[ids[0]] = 33.33;
+        next[ids[1]] = 66.67;
+      } else {
+        ids.forEach((id, i) => (next[id] = i === 0 ? 33.34 : i < 3 ? 33.33 : 0));
+      }
     } else if (preset === '25') {
-      ids.forEach((id, i) => (next[id] = i < 4 ? 25 : 0));
+      if (ids.length === 2) {
+        next[ids[0]] = 25;
+        next[ids[1]] = 75;
+      } else if (ids.length === 3) {
+        next[ids[0]] = 25;
+        next[ids[1]] = 25;
+        next[ids[2]] = 50;
+      } else {
+        ids.forEach((id, i) => (next[id] = i < 4 ? 25 : 0));
+      }
     }
     setPercentages(next);
   };
@@ -756,7 +808,7 @@ export function AdvancedSplitModal({ open, defaultGroupId, editExpense, onClose 
                   key={m.id}
                   type="button"
                   onClick={() => setSplitMode(m.id)}
-                  className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  className={`py-2 px-1 rounded-xl text-[11px] sm:text-xs font-bold transition-all cursor-pointer truncate ${
                     splitMode === m.id
                       ? 'bg-[#10B981] text-white shadow-xs'
                       : 'text-[#4B5563] dark:text-slate-300 hover:text-[#111827]'
@@ -793,9 +845,7 @@ export function AdvancedSplitModal({ open, defaultGroupId, editExpense, onClose 
                         max={100}
                         step={1}
                         value={pct}
-                        onChange={(e) =>
-                          setPercentages((prev) => ({ ...prev, [member.id]: Number(e.target.value) }))
-                        }
+                        onChange={(e) => updateMemberPercentage(member.id, Number(e.target.value))}
                         className="w-full splitly-slider mt-1.5"
                       />
                     </div>
@@ -806,12 +856,7 @@ export function AdvancedSplitModal({ open, defaultGroupId, editExpense, onClose 
                         max={100}
                         step="0.01"
                         value={pct}
-                        onChange={(e) =>
-                          setPercentages((prev) => ({
-                            ...prev,
-                            [member.id]: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                          }))
-                        }
+                        onChange={(e) => updateMemberPercentage(member.id, Number(e.target.value) || 0)}
                         className="w-full text-right text-sm font-bold tabular-nums outline-none bg-transparent"
                       />
                       <span className="text-xs text-[#6B7280] ml-1">%</span>

@@ -66,7 +66,7 @@ export async function fetchLiveFxRates(): Promise<FxRateResult> {
   }
 
   try {
-    const res = await fetch('https://api.frankfurter.app/latest?from=INR&to=USD,EUR,GBP', {
+    const res = await fetch('https://open.er-api.com/v6/latest/INR', {
       signal: AbortSignal.timeout(4000),
     });
     if (res.ok) {
@@ -77,8 +77,7 @@ export async function fetchLiveFxRates(): Promise<FxRateResult> {
         USD: rates.USD ? round2(1 / rates.USD) : fallback.USD,
         EUR: rates.EUR ? round2(1 / rates.EUR) : fallback.EUR,
         GBP: rates.GBP ? round2(1 / rates.GBP) : fallback.GBP,
-        // AED is pegged to USD at 3.6725
-        AED: rates.USD ? round2(1 / rates.USD / 3.6725) : fallback.AED,
+        AED: rates.AED ? round2(1 / rates.AED) : fallback.AED,
       };
       const result: FxRateResult = {
         ratesToInr,

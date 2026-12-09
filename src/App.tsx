@@ -300,13 +300,15 @@ export default function App() {
         {nav === 'profile' && <ProfileSettingsView />}
       </main>
 
-      {/* Floating Dark Pill Mobile Bottom Nav (44px+ tap targets) */}
-      <nav className="no-print lg:hidden fixed bottom-4 inset-x-4 max-w-sm mx-auto z-30 rounded-full bg-[#161D1A]/95 dark:bg-[#0F1714]/95 backdrop-blur-md border border-white/10 shadow-2xl px-2.5 py-2 flex items-center justify-between">
+      {/* Floating Frosted-Light Pill Mobile Bottom Nav (44px+ tap targets) */}
+      <nav className="no-print lg:hidden fixed bottom-4 inset-x-4 max-w-sm mx-auto z-30 rounded-full bg-white/95 dark:bg-[#16221D]/95 backdrop-blur-md border border-[#DCE6E0] dark:border-[#24342D] shadow-[0_10px_28px_rgba(15,23,42,0.12)] px-2.5 py-2 flex items-center justify-between">
         <button
           onClick={() => setNav('home')}
           aria-label={t(locale, 'home')}
           className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
-            nav === 'home' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
+            nav === 'home'
+              ? 'bg-[#EAF8F0] text-[#0B7B44] dark:bg-[#10B981]/25 dark:text-[#34D399]'
+              : 'text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white'
           }`}
         >
           <Home className="w-5 h-5" />
@@ -315,7 +317,9 @@ export default function App() {
           onClick={() => setNav('groups')}
           aria-label={t(locale, 'groups')}
           className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
-            nav === 'groups' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
+            nav === 'groups'
+              ? 'bg-[#EAF8F0] text-[#0B7B44] dark:bg-[#10B981]/25 dark:text-[#34D399]'
+              : 'text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white'
           }`}
         >
           <Users className="w-5 h-5" />
@@ -323,7 +327,7 @@ export default function App() {
         <button
           onClick={() => openAddExpense()}
           aria-label="Add Expense"
-          className="w-12 h-12 rounded-full bg-white hover:bg-[#EAF8F0] text-[#161D1A] shadow-md flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+          className="w-12 h-12 rounded-full bg-[#10B981] hover:bg-[#059669] text-white shadow-md shadow-[#10B981]/30 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
         >
           <Plus className="w-6 h-6 stroke-[2.5]" />
         </button>
@@ -331,7 +335,9 @@ export default function App() {
           onClick={() => setNav('activity')}
           aria-label={t(locale, 'activity')}
           className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer relative ${
-            nav === 'activity' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
+            nav === 'activity'
+              ? 'bg-[#EAF8F0] text-[#0B7B44] dark:bg-[#10B981]/25 dark:text-[#34D399]'
+              : 'text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white'
           }`}
         >
           <Bell className="w-5 h-5" />
@@ -343,7 +349,9 @@ export default function App() {
           onClick={() => setNav('profile')}
           aria-label={t(locale, 'profile')}
           className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
-            nav === 'profile' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
+            nav === 'profile'
+              ? 'bg-[#EAF8F0] text-[#0B7B44] dark:bg-[#10B981]/25 dark:text-[#34D399]'
+              : 'text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white'
           }`}
         >
           <User className="w-5 h-5" />

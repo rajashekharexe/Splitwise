@@ -12,7 +12,7 @@
         "oAuthBrandDisplayName": "Splitly",
         "supportEmail": "rajashekhar.exe@gmail.com",
         "authorizedRedirectUris": [
-          "https://splitly-invictus-2026.firebaseapp.com/__/auth/handler",
+          "https://splitly-d658b.firebaseapp.com/__/auth/handler",
           "http://localhost:5174",
           "http://localhost:5173"
         ]

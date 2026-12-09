@@ -7,12 +7,12 @@ import {
 } from 'firebase/firestore';
 
 export const firebaseConfig = {
-  projectId: 'splitly-invictus-2026',
-  appId: '1:1059516910076:web:eef58b815d4d619532ca79',
-  storageBucket: 'splitly-invictus-2026.firebasestorage.app',
-  apiKey: 'AIzaSyCMHeKDIkHo0-0mG2R5Ws-Qd9b5nNjffwA',
-  authDomain: 'splitly-invictus-2026.firebaseapp.com',
-  messagingSenderId: '1059516910076',
+  projectId: 'splitly-d658b',
+  appId: '1:622773156878:web:4f01752446c1420a82d05f',
+  storageBucket: 'splitly-d658b.firebasestorage.app',
+  apiKey: 'AIzaSyBDzUurQhbwpUf0JGLilopzMHEskM_HSQI',
+  authDomain: 'splitly-d658b.firebaseapp.com',
+  messagingSenderId: '622773156878',
 };
 
 export const app = initializeApp(firebaseConfig);

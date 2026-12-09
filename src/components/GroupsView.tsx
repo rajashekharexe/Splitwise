@@ -177,7 +177,7 @@ export function GroupsView({
       totalSpent: Math.round(spent),
       myOwe: myBal < 0 ? Math.round(Math.abs(myBal)) : 0,
       myOwed: myBal > 0 ? Math.round(myBal) : 0,
-      budgetPct: activeGroup.budget > 0 ? Math.min(100, Math.round((spent / activeGroup.budget) * 100)) : 0,
+      budgetPct: activeGroup.budget > 0 ? Math.round((spent / activeGroup.budget) * 100) : 0,
       categoryBreakdown: catArr,
       memberCompare: memArr,
       biggestSpender: topSpender && topSpender.Paid > 0 ? { name: topSpender.name, amount: topSpender.Paid } : null,
@@ -571,11 +571,11 @@ export function GroupsView({
               <label className="font-semibold text-[#5C6670] block mb-1">Group Budget (₹)</label>
               <input
                 type="number"
-                min={500}
-                step={500}
+                min={1}
+                step={100}
                 value={activeGroup.budget}
                 onChange={(e) =>
-                  void updateGroup(activeGroup.id, { budget: Math.max(500, Number(e.target.value) || 1000) })
+                  void updateGroup(activeGroup.id, { budget: Math.max(1, Number(e.target.value) || 1000) })
                 }
                 className="w-full px-3 py-1.5 rounded-lg border border-[#D4E3DA] dark:border-[#2A3C34] bg-white dark:bg-[#131C18] font-bold"
               />
@@ -647,7 +647,7 @@ export function GroupsView({
                 className={`h-full rounded-full transition-all duration-300 ${
                   budgetPct >= 90 ? 'bg-[#D93829]' : 'bg-[#10B981]'
                 }`}
-                style={{ width: `${budgetPct}%` }}
+                style={{ width: `${Math.min(100, budgetPct)}%` }}
               />
             </div>
             <span
@@ -660,11 +660,19 @@ export function GroupsView({
               {budgetPct}%
             </span>
           </div>
-          {budgetPct >= 80 && (
-            <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-              Insight: Group budget is at {budgetPct}% ({formatInr(Math.max(0, activeGroup.budget - totalSpent))} remaining).
-            </div>
-          )}
+          <div
+            className={`text-[11px] font-semibold ${
+              totalSpent > activeGroup.budget
+                ? 'text-[#C92A1E] dark:text-rose-400'
+                : budgetPct >= 80
+                ? 'text-amber-700 dark:text-amber-300'
+                : 'text-[#5C6670] dark:text-slate-400'
+            }`}
+          >
+            {totalSpent > activeGroup.budget
+              ? `Over budget by ${formatInr(totalSpent - activeGroup.budget)} (${budgetPct}% used)`
+              : `${formatInr(Math.max(0, activeGroup.budget - totalSpent))} remaining of ${formatInr(activeGroup.budget)} budget`}
+          </div>
         </div>
 
         {/* Sub-Tabs */}

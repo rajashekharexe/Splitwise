@@ -160,6 +160,9 @@ export function HomeDashboard({
     for (const g of activeGroups) {
       const spent = activeExpenses.filter((e) => e.groupId === g.id).reduce((s, e) => s + e.amountInr, 0);
       const pct = g.budget > 0 ? Math.round((spent / g.budget) * 100) : 0;
+      if (pct > 100) {
+        return `${g.name} is over budget at ${pct}% (${formatInr(spent - g.budget)} over ${formatInr(g.budget)}).`;
+      }
       if (pct >= 80) {
         return `${g.name} has reached ${pct}% of its ${formatInr(g.budget)} budget (${formatInr(
           Math.max(0, g.budget - spent)

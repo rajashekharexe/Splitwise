@@ -6,6 +6,26 @@
         ".write": "auth != null && auth.uid === $uid"
       }
     },
+    "inviteCodes": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null && (!data.exists() || data.child('createdBy').val() === auth.uid)"
+      }
+    },
+    "sharedGroups": {
+      "$groupId": {
+        ".read": "auth != null && (data.child('memberUids').child(auth.uid).val() === true || !data.exists())",
+        ".write": "auth != null && (!data.exists() || data.child('memberUids').child(auth.uid).val() === true)",
+        "memberUids": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid"
+          }
+        },
+        "members": {
+          ".write": "auth != null && root.child('sharedGroups').child($groupId).child('memberUids').child(auth.uid).val() === true"
+        }
+      }
+    },
     ".read": false,
     ".write": false
   }

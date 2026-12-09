@@ -2,7 +2,10 @@ import { useMemo, useState } from 'react';
 import {
   Archive,
   BarChart3,
+  Check,
+  Copy,
   Edit3,
+  KeyRound,
   Lock,
   MessageSquare,
   Pin,
@@ -64,6 +67,7 @@ export function GroupsView({
     expenses,
     settlements,
     addGroup,
+    joinGroupByCode,
     addFriend,
     updateGroup,
     togglePinGroup,
@@ -81,6 +85,10 @@ export function GroupsView({
   const [commentText, setCommentText] = useState('');
   const [editGroupOpen, setEditGroupOpen] = useState(false);
   const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const [joinGroupOpen, setJoinGroupOpen] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const [ngName, setNgName] = useState('');
   const [ngType, setNgType] = useState<Group['type']>('Trip Group');
@@ -207,8 +215,75 @@ export function GroupsView({
     onSelectGroup(created.id);
     setNewGroupOpen(false);
     setNgName('');
-    toast.success(`Group "${created.name}" synced to cloud!`);
+    toast.success(`Group "${created.name}" synced! Invite code: ${created.inviteCode ?? ''}`);
   };
+
+  const handleJoinGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinCode.trim() || joining) return;
+    setJoining(true);
+    try {
+      const res = await joinGroupByCode(joinCode);
+      if (res.ok && res.groupId) {
+        onSelectGroup(res.groupId);
+        setJoinGroupOpen(false);
+        setJoinCode('');
+        toast.success(res.message);
+      } else {
+        toast.error(res.message);
+      }
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const handleCopyInviteCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      // Fallback ignored on restricted WebView
+    }
+    setCopiedCode(true);
+    toast.success(`Invite code ${code} copied! Share it with friends.`);
+    setTimeout(() => setCopiedCode(false), 2000);
+  };
+
+  const renderJoinGroupModal = () =>
+    joinGroupOpen && (
+      <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <form
+          onSubmit={(e) => void handleJoinGroup(e)}
+          className="bg-white dark:bg-[#131C18] rounded-3xl max-w-sm w-full p-5 shadow-2xl border border-[#DCE6E0] dark:border-[#24342D] space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-bold flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#10B981]" /> Join Live Group
+            </h3>
+            <button type="button" onClick={() => setJoinGroupOpen(false)} className="cursor-pointer">
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <p className="text-xs text-[#5C6670] dark:text-slate-400">
+            Enter your friend&apos;s 6-character Splitly Invite Code to join their group with real-time expense, chat, and settlement sync.
+          </p>
+          <input
+            value={joinCode}
+            onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))}
+            placeholder="e.g. G7K4M2"
+            maxLength={6}
+            className="w-full px-4 py-3 rounded-2xl border border-[#DCE6E0] dark:border-[#24342D] bg-[#F7FAF8] dark:bg-[#18241F] text-center text-xl font-extrabold tracking-[0.28em] uppercase outline-none focus:border-[#10B981]"
+            required
+          />
+          <button
+            type="submit"
+            disabled={joining || joinCode.trim().length < 6}
+            className="w-full py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+          >
+            {joining ? 'Joining...' : 'Join Shared Group'}
+          </button>
+        </form>
+      </div>
+    );
 
   const renderNewGroupModal = () =>
     newGroupOpen && (
@@ -318,13 +393,22 @@ export function GroupsView({
         <p className="text-sm text-[#5C6670] dark:text-slate-400 max-w-md mx-auto">
           Add friends, set a budget, split bills with custom percentages, chat, run polls, and settle via UPI QR—100% free with live cloud sync.
         </p>
-        <button
-          onClick={() => setNewGroupOpen(true)}
-          className="px-6 py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-bold inline-flex items-center gap-2 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" /> Create New Group
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            onClick={() => setNewGroupOpen(true)}
+            className="px-6 py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-bold inline-flex items-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" /> Create New Group
+          </button>
+          <button
+            onClick={() => setJoinGroupOpen(true)}
+            className="px-5 py-3 rounded-2xl bg-[#F4F7F5] dark:bg-[#18241F] hover:bg-[#EAF8F0] text-[#0B7B44] dark:text-[#34D399] border border-[#CFE6D8] dark:border-[#24342D] text-sm font-bold inline-flex items-center gap-2 cursor-pointer"
+          >
+            <KeyRound className="w-4 h-4" /> Join by Code
+          </button>
+        </div>
         {renderNewGroupModal()}
+        {renderJoinGroupModal()}
       </div>
     );
   }
@@ -368,6 +452,12 @@ export function GroupsView({
             </button>
           )}
           <button
+            onClick={() => setJoinGroupOpen(true)}
+            className="px-3 py-2 rounded-xl bg-[#EAF8F0] dark:bg-[#10B981]/15 hover:bg-[#D9F3E5] text-[#0B7B44] dark:text-[#34D399] border border-[#CFE6D8] dark:border-[#10B981]/30 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" /> Join by Code
+          </button>
+          <button
             onClick={() => setNewGroupOpen(true)}
             className="px-3.5 py-2 rounded-xl bg-white dark:bg-[#131C18] hover:bg-[#F7FAF8] text-[#0B7B44] dark:text-[#34D399] border border-[#CFE6D8] dark:border-[#24342D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
           >
@@ -392,8 +482,35 @@ export function GroupsView({
                   </span>
                 )}
               </h1>
-              <div className="text-xs text-[#5C6670] dark:text-slate-400">
-                {activeGroup.memberIds.length} Members · {activeGroup.type}
+              <div className="text-xs text-[#5C6670] dark:text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                <span>
+                  {activeGroup.memberIds.length} Members · {activeGroup.type}
+                </span>
+                {activeGroup.inviteCode && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EAF8F0] dark:bg-[#10B981]/20 border border-[#C6F0D8] dark:border-[#10B981]/30 text-[#0B7B44] dark:text-[#34D399] font-bold">
+                    <KeyRound className="w-3 h-3" />
+                    <span className="tracking-wider font-mono">{activeGroup.inviteCode}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyInviteCode(activeGroup.inviteCode!)}
+                      title="Copy invite code"
+                      className="ml-0.5 hover:opacity-75 cursor-pointer"
+                    >
+                      {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    </button>
+                    <a
+                      href={`https://wa.me/?text=${encodeURIComponent(
+                        `Join my live group "${activeGroup.name}" on Splitly!\nOpen Splitly -> Groups -> Join by Code -> Enter: ${activeGroup.inviteCode}`
+                      )}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Share invite on WhatsApp"
+                      className="hover:opacity-75"
+                    >
+                      <Share2 className="w-3 h-3" />
+                    </a>
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -892,6 +1009,7 @@ export function GroupsView({
       )}
 
       {renderNewGroupModal()}
+      {renderJoinGroupModal()}
     </div>
   );
 }

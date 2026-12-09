@@ -96,18 +96,26 @@ export function HomeDashboard({
 
   const weeklyData = useMemo(() => {
     const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const totals = [0, 0, 0, 0, 0, 0, 0];
+    const paidTotals = [0, 0, 0, 0, 0, 0, 0];
+    const spentTotals = [0, 0, 0, 0, 0, 0, 0];
     for (const exp of activeExpenses) {
       const d = new Date(exp.date + 'T00:00:00');
       const dayIdx = (d.getDay() + 6) % 7;
+      const myPaid = exp.payers.find((p) => p.memberId === currentUserId)?.amount ?? 0;
       const myShare = exp.splits.find((s) => s.memberId === currentUserId)?.amount ?? 0;
-      totals[dayIdx] += Math.round(chartRange === 'week' ? myShare : exp.amountInr);
+      if (chartRange === 'week') {
+        paidTotals[dayIdx] += Math.round(myPaid);
+        spentTotals[dayIdx] += Math.round(myShare);
+      } else {
+        paidTotals[dayIdx] += Math.round(exp.amountInr);
+        spentTotals[dayIdx] += Math.round(myShare);
+      }
     }
-    const maxVal = Math.max(...totals, 1);
     return days.map((day, idx) => ({
       day,
-      amount: totals[idx],
-      highlight: totals[idx] > 0 && totals[idx] >= maxVal * 0.75,
+      paid: paidTotals[idx],
+      spent: spentTotals[idx],
+      amount: spentTotals[idx],
     }));
   }, [activeExpenses, currentUserId, chartRange]);
 
@@ -144,7 +152,7 @@ export function HomeDashboard({
         color: CATEGORY_COLORS[name as ExpenseCategory] ?? '#64748B',
       }))
       .sort((a, b) => b.value - a.value)
-      .slice(0, 4);
+      .slice(0, 5);
   }, [activeExpenses, currentUserId]);
 
   // Rule-based Smart Insight (zero paid AI)
@@ -343,38 +351,71 @@ export function HomeDashboard({
 
           <div className="h-56 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={weeklyData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+              <BarChart data={weeklyData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }} barGap={4}>
                 <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fill: '#6B7280', fontSize: 12 }} />
                 <YAxis axisLine={false} tickLine={false} tick={{ fill: '#9CA3AF', fontSize: 11 }} tickFormatter={(v) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`)} />
-                <Tooltip formatter={(value) => [`₹${Number(value).toLocaleString('en-IN')}`, 'Spent']} />
-                <Bar dataKey="amount" radius={[8, 8, 4, 4]} maxBarSize={36}>
-                  {weeklyData.map((entry, idx) => (
-                    <Cell key={idx} fill={entry.highlight ? '#10B981' : '#7ADBA8'} />
-                  ))}
-                </Bar>
+                <Tooltip
+                  formatter={(value, name) => [
+                    `₹${Number(value).toLocaleString('en-IN')}`,
+                    name === 'paid' ? (chartRange === 'week' ? 'You Paid' : 'Group Total') : 'Your Share',
+                  ]}
+                />
+                <Bar dataKey="paid" fill="#10B981" radius={[6, 6, 3, 3]} maxBarSize={18} />
+                <Bar dataKey="spent" fill="#EF4444" radius={[6, 6, 3, 3]} maxBarSize={18} />
               </BarChart>
             </ResponsiveContainer>
           </div>
+          <div className="flex items-center justify-between pt-3 mt-1 border-t border-[#EFF4F1] dark:border-[#24342D] text-xs">
+            <div className="flex items-center gap-4">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#374151] dark:text-slate-300">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#10B981]" />
+                {chartRange === 'week' ? 'You Paid' : 'Group Paid'}
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#374151] dark:text-slate-300">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#EF4444]" />
+                Your Share
+              </span>
+            </div>
+            <span className="text-[11px] font-bold text-[#0B7B44] dark:text-[#34D399] tabular-nums">
+              {formatInr(totalMySpend)} total share
+            </span>
+          </div>
         </div>
 
-        <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-4">
+        <div className="lg:col-span-5 grid grid-cols-1 gap-4">
+          {/* Circular Ring Donut + Per-Category Progress Bars */}
           <div className="bg-white dark:bg-[#131C18] rounded-2xl border border-[#E5ECE8] dark:border-[#24342D] p-5 shadow-2xs">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-bold">{t(locale, 'topCategory')}</h2>
-              <span className="text-xs font-bold text-[#5C6670] tabular-nums">
-                Total: {formatInr(totalMySpend)}
+            <div className="flex items-center justify-between mb-2">
+              <div>
+                <h2 className="text-base font-bold">Expense by Category</h2>
+                <p className="text-xs text-[#5C6670] dark:text-slate-400 tabular-nums">
+                  {formatInr(totalMySpend)} total spent
+                </p>
+              </div>
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#F4F7F5] dark:bg-[#18241F] text-[#5C6670] dark:text-slate-300">
+                {categoryData.length} categories
               </span>
             </div>
             {categoryData.length === 0 ? (
-              <div className="py-7 text-center text-xs text-[#6B7280]">
-                Category chart will appear after your first expense.
+              <div className="py-10 text-center text-xs text-[#6B7280]">
+                Circular category breakdown will appear after your first expense.
               </div>
             ) : (
-              <div className="flex items-center gap-4">
-                <div className="w-28 h-28 shrink-0 relative">
+              <div className="space-y-4">
+                <div className="h-44 w-full relative">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
-                      <Pie data={categoryData} dataKey="value" nameKey="name" innerRadius={32} outerRadius={50} paddingAngle={3} stroke="none" isAnimationActive={false}>
+                      <Pie
+                        data={categoryData}
+                        dataKey="value"
+                        nameKey="name"
+                        innerRadius={50}
+                        outerRadius={76}
+                        paddingAngle={3}
+                        cornerRadius={6}
+                        stroke="none"
+                        isAnimationActive={false}
+                      >
                         {categoryData.map((c) => (
                           <Cell key={c.name} fill={c.color} />
                         ))}
@@ -382,20 +423,38 @@ export function HomeDashboard({
                       <Tooltip formatter={(v) => `₹${Number(v).toLocaleString('en-IN')}`} />
                     </PieChart>
                   </ResponsiveContainer>
-                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                    <span className="text-[10px] font-extrabold tabular-nums">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#6B7280]">
+                      Total
+                    </span>
+                    <span className="text-base font-extrabold tabular-nums">
                       {formatInr(totalMySpend)}
                     </span>
                   </div>
                 </div>
-                <div className="flex-1 space-y-2 text-xs">
+
+                {/* Per-Category Colored Horizontal Progress Bar Rows */}
+                <div className="space-y-2.5">
                   {categoryData.map((cat) => (
-                    <div key={cat.name} className="flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-2 font-medium truncate">
-                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: cat.color }} />
-                        <span className="truncate">{cat.name}</span>
-                      </span>
-                      <span className="font-bold tabular-nums">{cat.pct}%</span>
+                    <div key={cat.name} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <CategoryIcon category={cat.name} size="sm" />
+                          <span className="font-bold truncate">{cat.name}</span>
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
+                          <span className="text-[11px] font-semibold text-[#5C6670] dark:text-slate-400">
+                            {cat.pct}%
+                          </span>
+                          <span className="font-extrabold">{formatInr(cat.value)}</span>
+                        </div>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#EFF4F1] dark:bg-[#1E2C26] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{ width: `${Math.max(4, cat.pct)}%`, backgroundColor: cat.color }}
+                        />
+                      </div>
                     </div>
                   ))}
                 </div>

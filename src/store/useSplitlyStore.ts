@@ -1,5 +1,5 @@
 import { signOut, type User as FirebaseUser } from 'firebase/auth';
-import { onValue, ref, set, update, type Unsubscribe } from 'firebase/database';
+import { get as dbGet, onValue, ref, set, update, type Unsubscribe } from 'firebase/database';
 import { create } from 'zustand';
 import { auth, rtdb } from '../lib/firebase';
 import type {
@@ -21,6 +21,16 @@ import {
   parseCsvExpenses,
   toPaise,
 } from '../utils/math';
+
+interface SharedGroupPayload {
+  meta: Group;
+  memberUids?: Record<string, boolean>;
+  members?: Record<string, Member>;
+  expenses?: Record<string, Expense>;
+  settlements?: Record<string, Settlement>;
+  messages?: Record<string, ChatMessage>;
+  activities?: Record<string, ActivityEntry>;
+}
 
 interface SplitlyState {
   authReady: boolean;
@@ -63,7 +73,8 @@ interface SplitlyState {
   ) => Promise<'recorded' | 'duplicate'>;
   confirmSettlement: (settlementId: string) => Promise<void>;
 
-  addGroup: (g: Omit<Group, 'id' | 'createdAt' | 'ownerId'>) => Promise<Group>;
+  addGroup: (g: Omit<Group, 'id' | 'createdAt' | 'ownerId' | 'inviteCode'>) => Promise<Group>;
+  joinGroupByCode: (code: string) => Promise<{ ok: boolean; groupId?: string; message: string }>;
   updateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
   togglePinGroup: (groupId: string) => Promise<void>;
   toggleArchiveGroup: (groupId: string) => Promise<void>;
@@ -87,6 +98,13 @@ interface SplitlyState {
 const uid = (prefix: string) => `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 const AVATAR_PALETTE = ['#10B981', '#2563EB', '#DB2777', '#D97706', '#7C3AED', '#0891B2', '#DC2626'];
 
+function makeInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
 function clean<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
@@ -106,13 +124,18 @@ function objToList<T>(val: Record<string, T> | T[] | null | undefined): T[] {
   return Object.values(val).filter(Boolean);
 }
 
-let activeUnsub: Unsubscribe | null = null;
+let userUnsub: Unsubscribe | null = null;
+const groupUnsubs = new Map<string, Unsubscribe>();
+const sharedDataByGroup = new Map<string, SharedGroupPayload>();
 
-function detachListener() {
-  if (activeUnsub) {
-    activeUnsub();
-    activeUnsub = null;
+function detachAllListeners() {
+  if (userUnsub) {
+    userUnsub();
+    userUnsub = null;
   }
+  groupUnsubs.forEach((u) => u());
+  groupUnsubs.clear();
+  sharedDataByGroup.clear();
 }
 
 export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
@@ -122,6 +145,92 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
     friends.forEach((f) => byId.set(f.id, f));
     groups.forEach((g) => g.members?.forEach((m) => { if (!byId.has(m.id)) byId.set(m.id, m); }));
     return Array.from(byId.values());
+  };
+
+  const flushSharedGroups = () => {
+    const userId = get().currentUserId;
+    const groups: Group[] = [];
+    const expenses: Expense[] = [];
+    const settlements: Settlement[] = [];
+    const messages: ChatMessage[] = [];
+    const activities: ActivityEntry[] = [];
+
+    for (const [gId, payload] of sharedDataByGroup.entries()) {
+      if (!payload?.meta) continue;
+      const roster = objToList(payload.members);
+      const rosterIds = roster.map((m) => m.id);
+      const metaIds = Array.isArray(payload.meta.memberIds) ? payload.meta.memberIds : [];
+      const mergedIds = Array.from(new Set([...metaIds, ...rosterIds, ...(userId ? [userId] : [])]));
+
+      groups.push({
+        ...payload.meta,
+        id: gId,
+        memberIds: mergedIds,
+        members: roster,
+      });
+
+      objToList(payload.expenses).forEach((e) => {
+        expenses.push({
+          ...e,
+          groupId: gId,
+          comments: Array.isArray(e.comments) ? e.comments : [],
+          reactions: Array.isArray(e.reactions) ? e.reactions : [],
+          payers: Array.isArray(e.payers) ? e.payers : [],
+          splits: Array.isArray(e.splits) ? e.splits : [],
+          amountPaise: e.amountPaise ?? toPaise(e.amountInr),
+          exchangeRateUsed: e.exchangeRateUsed ?? 1,
+          rateSource: e.rateSource ?? 'base',
+        });
+      });
+
+      objToList(payload.settlements).forEach((s) => {
+        settlements.push({
+          ...s,
+          groupId: gId,
+          amountPaise: s.amountPaise ?? toPaise(s.amountInr),
+        });
+      });
+
+      objToList(payload.messages).forEach((m) => {
+        messages.push({
+          ...m,
+          groupId: gId,
+          reactions: Array.isArray(m.reactions) ? m.reactions : [],
+          poll: m.poll
+            ? {
+                ...m.poll,
+                options: (m.poll.options ?? []).map((o) => ({
+                  ...o,
+                  voterIds: Array.isArray(o.voterIds) ? o.voterIds : [],
+                })),
+              }
+            : undefined,
+        });
+      });
+
+      objToList(payload.activities).forEach((a) => {
+        activities.push({ ...a, groupId: gId });
+      });
+    }
+
+    groups.sort(
+      (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt.localeCompare(a.createdAt)
+    );
+    expenses.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    settlements.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    messages.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    activities.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    setStore((state) => ({
+      groups,
+      expenses,
+      settlements,
+      messages,
+      activities,
+      members: recomputeMembers(state.userProfile, state.friends, groups),
+      syncing: false,
+      syncError: null,
+    }));
   };
 
   return {
@@ -169,7 +278,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
     },
 
     bindUserSession: (fbUser) => {
-      detachListener();
+      detachAllListeners();
 
       if (!fbUser) {
         setStore({
@@ -213,18 +322,14 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
         members: [fallbackProfile],
       });
 
-      const userRootRef = ref(rtdb, `users/${userUid}`);
-      activeUnsub = onValue(
-        userRootRef,
+      // Listen to /users/{uid} (profile, friends, joinedGroupIds)
+      userUnsub = onValue(
+        ref(rtdb, `users/${userUid}`),
         (snapshot) => {
           const data = snapshot.val() as {
             profile?: Member & { defaultCurrency?: CurrencyCode };
             friends?: Record<string, Member>;
-            groups?: Record<string, Group>;
-            expenses?: Record<string, Expense>;
-            settlements?: Record<string, Settlement>;
-            messages?: Record<string, ChatMessage>;
-            activities?: Record<string, ActivityEntry>;
+            joinedGroupIds?: Record<string, boolean>;
           } | null;
 
           if (!data || !data.profile) {
@@ -237,72 +342,47 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
           }
 
           const profile: Member = data?.profile
-            ? {
-                ...fallbackProfile,
-                ...data.profile,
-                id: userUid,
-                isCurrentUser: true,
-              }
+            ? { ...fallbackProfile, ...data.profile, id: userUid, isCurrentUser: true }
             : fallbackProfile;
-
           const friends = objToList(data?.friends);
-          const groups = objToList(data?.groups)
-            .map((g) => ({
-              ...g,
-              memberIds: Array.isArray(g.memberIds) && g.memberIds.length > 0 ? g.memberIds : [userUid],
-            }))
-            .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt.localeCompare(a.createdAt));
+          const joinedIds = Object.entries(data?.joinedGroupIds ?? {})
+            .filter(([, ok]) => Boolean(ok))
+            .map(([id]) => id);
+          const joinedSet = new Set(joinedIds);
 
-          const expenses = objToList(data?.expenses)
-            .map((e) => ({
-              ...e,
-              comments: Array.isArray(e.comments) ? e.comments : [],
-              reactions: Array.isArray(e.reactions) ? e.reactions : [],
-              payers: Array.isArray(e.payers) ? e.payers : [],
-              splits: Array.isArray(e.splits) ? e.splits : [],
-              amountPaise: e.amountPaise ?? toPaise(e.amountInr),
-              exchangeRateUsed: e.exchangeRateUsed ?? 1,
-              rateSource: e.rateSource ?? 'base',
-            }))
-            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          // Remove listeners for left groups
+          for (const [gId, unsub] of groupUnsubs.entries()) {
+            if (!joinedSet.has(gId)) {
+              unsub();
+              groupUnsubs.delete(gId);
+              sharedDataByGroup.delete(gId);
+            }
+          }
 
-          const settlements = objToList(data?.settlements)
-            .map((s) => ({ ...s, amountPaise: s.amountPaise ?? toPaise(s.amountInr) }))
-            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          // Attach live listeners to each shared group
+          for (const gId of joinedIds) {
+            if (groupUnsubs.has(gId)) continue;
+            const unsub = onValue(ref(rtdb, `sharedGroups/${gId}`), (gSnap) => {
+              const val = gSnap.val() as SharedGroupPayload | null;
+              if (val) sharedDataByGroup.set(gId, val);
+              else sharedDataByGroup.delete(gId);
+              flushSharedGroups();
+            });
+            groupUnsubs.set(gId, unsub);
+          }
 
-          const messages = objToList(data?.messages)
-            .map((m) => ({
-              ...m,
-              reactions: Array.isArray(m.reactions) ? m.reactions : [],
-              poll: m.poll
-                ? {
-                    ...m.poll,
-                    options: (m.poll.options ?? []).map((o) => ({
-                      ...o,
-                      voterIds: Array.isArray(o.voterIds) ? o.voterIds : [],
-                    })),
-                  }
-                : undefined,
-            }))
-            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-
-          const activities = objToList(data?.activities).sort((a, b) =>
-            b.createdAt.localeCompare(a.createdAt)
-          );
-
-          setStore({
+          setStore((state) => ({
             userProfile: profile,
             defaultCurrency: (data?.profile?.defaultCurrency as CurrencyCode) || 'INR',
             friends,
-            groups,
-            expenses,
-            settlements,
-            messages,
-            activities,
-            members: recomputeMembers(profile, friends, groups),
+            members: recomputeMembers(profile, friends, state.groups),
             syncing: false,
             syncError: null,
-          });
+          }));
+
+          if (joinedIds.length === 0) {
+            flushSharedGroups();
+          }
         },
         (err) => {
           setStore({ syncing: false, syncError: err.message });
@@ -311,7 +391,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
     },
 
     logout: async () => {
-      detachListener();
+      detachAllListeners();
       await signOut(auth);
     },
 
@@ -336,7 +416,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       const actId = uid('act');
       const msgId = uid('m');
 
-      await update(ref(rtdb, `users/${userId}`), {
+      await update(ref(rtdb, `sharedGroups/${created.groupId}`), {
         [`expenses/${expId}`]: created,
         [`activities/${actId}`]: clean({
           id: actId,
@@ -366,14 +446,9 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       const existing = get().expenses.find((e) => e.id === expenseId);
       if (!existing || existing.locked) return;
       const now = new Date().toISOString();
-      const merged: Expense = clean({
-        ...existing,
-        ...patch,
-        id: existing.id,
-        updatedAt: now,
-      });
+      const merged: Expense = clean({ ...existing, ...patch, id: existing.id, updatedAt: now });
       const actId = uid('act');
-      await update(ref(rtdb, `users/${userId}`), {
+      await update(ref(rtdb, `sharedGroups/${merged.groupId}`), {
         [`expenses/${expenseId}`]: merged,
         [`activities/${actId}`]: clean({
           id: actId,
@@ -394,7 +469,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       if (!exp || exp.locked) return;
       const now = new Date().toISOString();
       const actId = uid('act');
-      await update(ref(rtdb, `users/${userId}`), {
+      await update(ref(rtdb, `sharedGroups/${exp.groupId}`), {
         [`expenses/${expenseId}/deleted`]: true,
         [`activities/${actId}`]: clean({
           id: actId,
@@ -415,7 +490,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       if (!exp) return;
       const now = new Date().toISOString();
       const actId = uid('act');
-      await update(ref(rtdb, `users/${userId}`), {
+      await update(ref(rtdb, `sharedGroups/${exp.groupId}`), {
         [`expenses/${expenseId}/deleted`]: false,
         [`activities/${actId}`]: clean({
           id: actId,
@@ -431,10 +506,9 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
     },
 
     toggleExpenseLock: async (expenseId) => {
-      const userId = get().currentUserId;
       const exp = get().expenses.find((e) => e.id === expenseId);
       if (!exp) return;
-      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/locked`), !exp.locked);
+      await set(ref(rtdb, `sharedGroups/${exp.groupId}/expenses/${expenseId}/locked`), !exp.locked);
     },
 
     addExpenseComment: async (expenseId, text) => {
@@ -446,7 +520,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
         ...exp.comments,
         { id: uid('c'), memberId: userId, text: trimmed, createdAt: new Date().toISOString() },
       ];
-      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/comments`), next);
+      await set(ref(rtdb, `sharedGroups/${exp.groupId}/expenses/${expenseId}/comments`), next);
     },
 
     toggleExpenseReaction: async (expenseId, emoji) => {
@@ -462,7 +536,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
         const ids = has ? existing.memberIds.filter((i) => i !== userId) : [...existing.memberIds, userId];
         next = ids.length ? list.map((r) => (r.emoji === emoji ? { ...r, memberIds: ids } : r)) : list.filter((r) => r.emoji !== emoji);
       }
-      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/reactions`), next);
+      await set(ref(rtdb, `sharedGroups/${exp.groupId}/expenses/${expenseId}/reactions`), next);
     },
 
     recordSettlement: async (input) => {
@@ -494,7 +568,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       const actId = uid('act');
       const msgId = uid('m');
 
-      await update(ref(rtdb, `users/${userId}`), {
+      await update(ref(rtdb, `sharedGroups/${s.groupId}`), {
         [`settlements/${sId}`]: s,
         [`activities/${actId}`]: clean({
           id: actId,
@@ -519,64 +593,115 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
     },
 
     confirmSettlement: async (settlementId) => {
-      const userId = get().currentUserId;
-      await set(ref(rtdb, `users/${userId}/settlements/${settlementId}/confirmedByReceiver`), true);
+      const s = get().settlements.find((x) => x.id === settlementId);
+      if (!s) return;
+      await set(ref(rtdb, `sharedGroups/${s.groupId}/settlements/${settlementId}/confirmedByReceiver`), true);
     },
 
     addGroup: async (input) => {
       const userId = get().currentUserId;
       const now = new Date().toISOString();
       const gId = uid('g');
+      const inviteCode = makeInviteCode();
       const allMembers = get().members;
       const uniqueIds = Array.from(new Set([userId, ...input.memberIds]));
-      const roster = uniqueIds
-        .map((id) => allMembers.find((m) => m.id === id))
-        .filter((m): m is Member => Boolean(m));
+      const membersMap: Record<string, Member> = {};
+      uniqueIds.forEach((id) => {
+        const m = allMembers.find((x) => x.id === id);
+        if (m) membersMap[id] = clean(m);
+      });
 
-      const created: Group = clean({
+      const meta: Group = clean({
         ...input,
         id: gId,
         ownerId: userId,
+        inviteCode,
         memberIds: uniqueIds,
-        members: roster,
         pinned: false,
         archived: false,
         createdAt: now,
       });
 
       const actId = uid('act');
-      await update(ref(rtdb, `users/${userId}`), {
-        [`groups/${gId}`]: created,
-        [`activities/${actId}`]: clean({
-          id: actId,
-          type: 'group_created',
-          groupId: gId,
-          title: `Created group "${created.name}"`,
-          subtitle: `${created.memberIds.length} members · Budget ₹${created.budget.toLocaleString('en-IN')}`,
-          createdBy: userId,
-          createdAt: now,
-        }),
+      await set(ref(rtdb, `sharedGroups/${gId}`), {
+        meta,
+        memberUids: { [userId]: true },
+        members: membersMap,
+        activities: {
+          [actId]: clean({
+            id: actId,
+            type: 'group_created',
+            groupId: gId,
+            title: `Created group "${meta.name}"`,
+            subtitle: `Invite Code: ${inviteCode} · ${uniqueIds.length} members`,
+            createdBy: userId,
+            createdAt: now,
+          }),
+        },
       });
-      return created;
+
+      await set(ref(rtdb, `inviteCodes/${inviteCode}`), {
+        groupId: gId,
+        groupName: meta.name,
+        createdBy: userId,
+        createdAt: now,
+      });
+
+      await set(ref(rtdb, `users/${userId}/joinedGroupIds/${gId}`), true);
+
+      return { ...meta, members: Object.values(membersMap) };
+    },
+
+    joinGroupByCode: async (rawCode) => {
+      const code = rawCode.trim().toUpperCase();
+      const userId = get().currentUserId;
+      const profile = get().userProfile;
+      if (!code || !userId || !profile) {
+        return { ok: false, message: 'Enter a valid 6-character invite code' };
+      }
+
+      const codeSnap = await dbGet(ref(rtdb, `inviteCodes/${code}`));
+      if (!codeSnap.exists()) {
+        return { ok: false, message: `Invite code "${code}" not found` };
+      }
+      const { groupId, groupName } = codeSnap.val() as { groupId: string; groupName?: string };
+
+      // 1. Add self to sharedGroups/{groupId}/memberUids/{userId}
+      await set(ref(rtdb, `sharedGroups/${groupId}/memberUids/${userId}`), true);
+      // 2. Add real user profile to sharedGroups/{groupId}/members/{userId}
+      await set(ref(rtdb, `sharedGroups/${groupId}/members/${userId}`), clean(profile));
+      // 3. Link group to user's joinedGroupIds + post live welcome message
+      await set(ref(rtdb, `users/${userId}/joinedGroupIds/${groupId}`), true);
+      const mId = uid('m');
+      await set(
+        ref(rtdb, `sharedGroups/${groupId}/messages/${mId}`),
+        clean({
+          id: mId,
+          groupId,
+          senderId: userId,
+          text: `${profile.name} joined the group live! 🎉`,
+          reactions: [],
+          createdAt: new Date().toISOString(),
+        })
+      );
+
+      return { ok: true, groupId, message: `Joined "${groupName ?? 'group'}" live!` };
     },
 
     updateGroup: async (groupId, patch) => {
-      const userId = get().currentUserId;
-      await update(ref(rtdb, `users/${userId}/groups/${groupId}`), clean(patch));
+      await update(ref(rtdb, `sharedGroups/${groupId}/meta`), clean(patch));
     },
 
     togglePinGroup: async (groupId) => {
-      const userId = get().currentUserId;
       const g = get().groups.find((x) => x.id === groupId);
       if (!g) return;
-      await set(ref(rtdb, `users/${userId}/groups/${groupId}/pinned`), !g.pinned);
+      await set(ref(rtdb, `sharedGroups/${groupId}/meta/pinned`), !g.pinned);
     },
 
     toggleArchiveGroup: async (groupId) => {
-      const userId = get().currentUserId;
       const g = get().groups.find((x) => x.id === groupId);
       if (!g) return;
-      await set(ref(rtdb, `users/${userId}/groups/${groupId}/archived`), !g.archived);
+      await set(ref(rtdb, `sharedGroups/${groupId}/meta/archived`), !g.archived);
     },
 
     removeGroupMember: async (groupId, memberId) => {
@@ -584,18 +709,16 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       const g = get().groups.find((x) => x.id === groupId);
       if (!g || memberId === userId) return;
       const nextIds = g.memberIds.filter((id) => id !== memberId);
-      const nextRoster = (g.members ?? []).filter((m) => m.id !== memberId);
-      await update(ref(rtdb, `users/${userId}/groups/${groupId}`), {
-        memberIds: nextIds,
-        members: nextRoster,
+      await update(ref(rtdb, `sharedGroups/${groupId}`), {
+        'meta/memberIds': nextIds,
+        [`members/${memberId}`]: null,
       });
     },
 
     toggleSimplifyDebts: async (groupId) => {
-      const userId = get().currentUserId;
       const g = get().groups.find((x) => x.id === groupId);
       if (!g) return;
-      await set(ref(rtdb, `users/${userId}/groups/${groupId}/simplifyDebts`), !g.simplifyDebts);
+      await set(ref(rtdb, `sharedGroups/${groupId}/meta/simplifyDebts`), !g.simplifyDebts);
     },
 
     addFriend: async (name, email, upiId) => {
@@ -621,12 +744,18 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       if (!userId || !profile) return;
       const nextName = name.trim() || profile.name;
       const nextUpi = upiId.trim() || profile.upiId;
-      await update(ref(rtdb, `users/${userId}/profile`), {
+      const updated = {
+        ...profile,
         name: nextName,
         upiId: nextUpi,
         initials: makeInitials(nextName),
         updatedAt: new Date().toISOString(),
-      });
+      };
+      await update(ref(rtdb, `users/${userId}/profile`), updated);
+      // Sync updated display name & UPI across all joined shared groups too
+      for (const g of get().groups) {
+        await set(ref(rtdb, `sharedGroups/${g.id}/members/${userId}`), clean(updated));
+      }
     },
 
     setDefaultCurrency: async (defaultCurrency) => {
@@ -641,7 +770,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       if (!trimmed || !userId) return;
       const mId = uid('m');
       await set(
-        ref(rtdb, `users/${userId}/messages/${mId}`),
+        ref(rtdb, `sharedGroups/${groupId}/messages/${mId}`),
         clean({
           id: mId,
           groupId,
@@ -659,7 +788,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
       if (!question.trim() || cleanOpts.length < 2 || !userId) return;
       const mId = uid('m');
       await set(
-        ref(rtdb, `users/${userId}/messages/${mId}`),
+        ref(rtdb, `sharedGroups/${groupId}/messages/${mId}`),
         clean({
           id: mId,
           groupId,
@@ -696,7 +825,7 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
           return { ...opt, voterIds: without };
         }),
       };
-      await set(ref(rtdb, `users/${userId}/messages/${messageId}/poll`), nextPoll);
+      await set(ref(rtdb, `sharedGroups/${msg.groupId}/messages/${messageId}/poll`), nextPoll);
     },
 
     toggleMessageReaction: async (messageId, emoji) => {
@@ -711,253 +840,97 @@ export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
         const ids = has ? existing.memberIds.filter((i) => i !== userId) : [...existing.memberIds, userId];
         next = ids.length ? msg.reactions.map((r) => (r.emoji === emoji ? { ...r, memberIds: ids } : r)) : msg.reactions.filter((r) => r.emoji !== emoji);
       }
-      await set(ref(rtdb, `users/${userId}/messages/${messageId}/reactions`), next);
+      await set(ref(rtdb, `sharedGroups/${msg.groupId}/messages/${messageId}/reactions`), next);
     },
 
-    /** Explicit opt-in Demo Data Seeder for competition judge demos (zero fake data by default). */
     loadDemoData: async () => {
       const userId = get().currentUserId;
       const me = get().userProfile;
       if (!userId || !me) return;
-      const now = new Date().toISOString();
 
-      const fRohan: Member = { id: 'demo_rohan', name: 'Rohan', email: 'rohan@demo.app', upiId: 'rohan@okhdfcbank', avatarBg: '#2563EB', initials: 'R', createdAt: now };
-      const fSneha: Member = { id: 'demo_sneha', name: 'Sneha', email: 'sneha@demo.app', upiId: 'sneha@ybl', avatarBg: '#DB2777', initials: 'S', createdAt: now };
-      const fPriya: Member = { id: 'demo_priya', name: 'Priya', email: 'priya@demo.app', upiId: 'priya@okicici', avatarBg: '#D97706', initials: 'P', createdAt: now };
-      const fKabir: Member = { id: 'demo_kabir', name: 'Kabir', email: 'kabir@demo.app', upiId: 'kabir@ibl', avatarBg: '#7C3AED', initials: 'K', createdAt: now };
-      const roster = [me, fRohan, fSneha, fPriya, fKabir];
+      const fRohan = await get().addFriend('Rohan', 'rohan@demo.app', 'rohan@okhdfcbank');
+      const fSneha = await get().addFriend('Sneha', 'sneha@demo.app', 'sneha@ybl');
+      const fPriya = await get().addFriend('Priya', 'priya@demo.app', 'priya@okicici');
 
-      const gGoa: Group = {
-        id: 'demo_goa',
+      const goa = await get().addGroup({
         name: 'Goa Trip',
         type: 'Trip Group',
         emoji: '✈️',
         coverPreset: 'goa-beach',
-        ownerId: userId,
-        memberIds: roster.map((m) => m.id),
-        members: roster,
+        memberIds: [userId, fRohan.id, fSneha.id, fPriya.id],
         budget: 30000,
-        pinned: true,
-        archived: false,
         simplifyDebts: true,
         defaultSplitMode: 'percentage',
-        defaultPercentages: { [me.id]: 20, demo_rohan: 20, demo_sneha: 20, demo_priya: 20, demo_kabir: 20 },
-        createdAt: '2026-12-01T09:00:00Z',
-      };
-
-      const gFlat: Group = {
-        id: 'demo_flat',
-        name: 'Flat 402 Crew',
-        type: 'Home & Flat',
-        emoji: '🏠',
-        coverPreset: 'city-flat',
-        ownerId: userId,
-        memberIds: [me.id, 'demo_rohan', 'demo_kabir'],
-        members: [me, fRohan, fKabir],
-        budget: 18000,
-        pinned: false,
-        archived: false,
-        simplifyDebts: true,
-        defaultSplitMode: 'percentage',
-        defaultPercentages: { [me.id]: 40, demo_rohan: 35, demo_kabir: 25 },
-        createdAt: '2026-11-20T09:00:00Z',
-      };
-
-      const expenses: Record<string, Expense> = {
-        demo_exp1: {
-          id: 'demo_exp1',
-          groupId: 'demo_goa',
-          title: 'Flight Tickets',
-          category: 'Travel',
-          originalAmount: 8000,
-          currency: 'INR',
-          exchangeRateUsed: 1,
-          rateSource: 'base',
-          amountInr: 8000,
-          amountPaise: 800000,
-          date: '2026-12-07',
-          createdBy: userId,
-          createdAt: '2026-12-07T08:30:00Z',
-          payers: [{ memberId: me.id, amount: 8000, amountPaise: 800000 }],
-          splitMode: 'equal',
-          splits: roster.map((m) => ({ memberId: m.id, amount: 1600, amountPaise: 160000, percentage: 20 })),
-          recurrence: 'none',
-          comments: [{ id: 'dc1', memberId: 'demo_rohan', text: 'Booked window seats for all of us!', createdAt: '2026-12-07T09:00:00Z' }],
-          reactions: [{ emoji: '🔥', memberIds: [me.id] }],
-        },
-        demo_exp2: {
-          id: 'demo_exp2',
-          groupId: 'demo_goa',
-          title: 'Beach Resort Stay',
-          category: 'Stay & Rent',
-          originalAmount: 6000,
-          currency: 'INR',
-          exchangeRateUsed: 1,
-          rateSource: 'base',
-          amountInr: 6000,
-          amountPaise: 600000,
-          date: '2026-12-07',
-          createdBy: userId,
-          createdAt: '2026-12-07T14:20:00Z',
-          payers: [{ memberId: 'demo_rohan', amount: 6000, amountPaise: 600000 }],
-          splitMode: 'equal',
-          splits: roster.map((m) => ({ memberId: m.id, amount: 1200, amountPaise: 120000, percentage: 20 })),
-          recurrence: 'none',
-          comments: [],
-          reactions: [],
-        },
-        demo_exp3: {
-          id: 'demo_exp3',
-          groupId: 'demo_goa',
-          title: 'Dinner at Beach Shack',
-          category: 'Food & Dining',
-          originalAmount: 2400,
-          currency: 'INR',
-          exchangeRateUsed: 1,
-          rateSource: 'base',
-          amountInr: 2400,
-          amountPaise: 240000,
-          date: '2026-12-08',
-          createdBy: userId,
-          createdAt: '2026-12-08T20:45:00Z',
-          payers: [{ memberId: 'demo_sneha', amount: 2400, amountPaise: 240000 }],
-          splitMode: 'percentage',
-          splits: [
-            { memberId: me.id, amount: 960, amountPaise: 96000, percentage: 40 },
-            { memberId: 'demo_rohan', amount: 720, amountPaise: 72000, percentage: 30 },
-            { memberId: 'demo_sneha', amount: 480, amountPaise: 48000, percentage: 20 },
-            { memberId: 'demo_priya', amount: 240, amountPaise: 24000, percentage: 10 },
-          ],
-          recurrence: 'none',
-          notes: 'Custom percentage split (40% / 30% / 20% / 10%)',
-          comments: [],
-          reactions: [],
-        },
-        demo_exp4: {
-          id: 'demo_exp4',
-          groupId: 'demo_goa',
-          title: 'Scooters & Fuel',
-          category: 'Travel',
-          originalAmount: 4250,
-          currency: 'INR',
-          exchangeRateUsed: 1,
-          rateSource: 'base',
-          amountInr: 4250,
-          amountPaise: 425000,
-          date: '2026-12-08',
-          createdBy: userId,
-          createdAt: '2026-12-08T11:00:00Z',
-          payers: [{ memberId: 'demo_priya', amount: 4250, amountPaise: 425000 }],
-          splitMode: 'equal',
-          splits: roster.map((m) => ({ memberId: m.id, amount: 850, amountPaise: 85000, percentage: 20 })),
-          recurrence: 'none',
-          comments: [],
-          reactions: [],
-        },
-        demo_exp5: {
-          id: 'demo_exp5',
-          groupId: 'demo_flat',
-          title: 'Wi-Fi & Electricity',
-          category: 'Utilities',
-          originalAmount: 3600,
-          currency: 'INR',
-          exchangeRateUsed: 1,
-          rateSource: 'base',
-          amountInr: 3600,
-          amountPaise: 360000,
-          date: '2026-12-05',
-          createdBy: userId,
-          createdAt: '2026-12-05T10:00:00Z',
-          payers: [{ memberId: me.id, amount: 3600, amountPaise: 360000 }],
-          splitMode: 'percentage',
-          splits: [
-            { memberId: me.id, amount: 1440, amountPaise: 144000, percentage: 40 },
-            { memberId: 'demo_rohan', amount: 1260, amountPaise: 126000, percentage: 35 },
-            { memberId: 'demo_kabir', amount: 900, amountPaise: 90000, percentage: 25 },
-          ],
-          recurrence: 'monthly',
-          comments: [],
-          reactions: [],
-        },
-      };
-
-      const messages: Record<string, ChatMessage> = {
-        dm1: { id: 'dm1', groupId: 'demo_goa', senderId: 'demo_rohan', text: 'Dinner at beach side tonight? 🌊', reactions: [], createdAt: '2026-12-08T20:24:00Z' },
-        dm2: { id: 'dm2', groupId: 'demo_goa', senderId: me.id, text: 'Sounds good! 👍', reactions: [], createdAt: '2026-12-08T20:25:00Z' },
-        dm3: {
-          id: 'dm3',
-          groupId: 'demo_goa',
-          senderId: 'demo_sneha',
-          expenseId: 'demo_exp3',
-          reactions: [
-            { emoji: '👍', memberIds: [me.id, 'demo_rohan'] },
-            { emoji: '❤️', memberIds: ['demo_priya'] },
-          ],
-          createdAt: '2026-12-08T20:46:00Z',
-        },
-        dm4: {
-          id: 'dm4',
-          groupId: 'demo_goa',
-          senderId: 'demo_sneha',
-          poll: {
-            question: 'Where shall we eat tomorrow?',
-            endsInLabel: 'Ends in 1h',
-            options: [
-              { id: 'dopt1', label: 'Beach Cafe', voterIds: [me.id, 'demo_rohan', 'demo_sneha'] },
-              { id: 'dopt2', label: 'Local Goan Restaurant', voterIds: ['demo_priya', 'demo_kabir'] },
-            ],
-          },
-          reactions: [],
-          createdAt: '2026-12-08T20:48:00Z',
-        },
-      };
-
-      const activities: Record<string, ActivityEntry> = {
-        da1: { id: 'da1', type: 'expense_added', groupId: 'demo_goa', expenseId: 'demo_exp3', title: 'Dinner at Beach Shack', subtitle: 'Goa Trip · 40/30/20/10% split (₹2,400)', amountDelta: -960, createdBy: userId, createdAt: '2026-12-08T20:45:00Z' },
-        da2: { id: 'da2', type: 'expense_added', groupId: 'demo_goa', expenseId: 'demo_exp1', title: 'Flight Tickets', subtitle: 'Goa Trip · equal split (₹8,000)', amountDelta: 6400, createdBy: userId, createdAt: '2026-12-07T08:30:00Z' },
-        da3: { id: 'da3', type: 'expense_added', groupId: 'demo_flat', expenseId: 'demo_exp5', title: 'Wi-Fi & Electricity', subtitle: 'Flat 402 Crew · 40/35/25% split (₹3,600)', amountDelta: 2160, createdBy: userId, createdAt: '2026-12-05T10:00:00Z' },
-      };
-
-      await update(ref(rtdb, `users/${userId}`), {
-        friends: { demo_rohan: fRohan, demo_sneha: fSneha, demo_priya: fPriya, demo_kabir: fKabir },
-        groups: { demo_goa: gGoa, demo_flat: gFlat },
-        expenses,
-        messages,
-        activities,
+        defaultPercentages: { [userId]: 25, [fRohan.id]: 25, [fSneha.id]: 25, [fPriya.id]: 25 },
       });
+
+      await get().addExpense({
+        groupId: goa.id,
+        title: 'Flight Tickets',
+        category: 'Travel',
+        originalAmount: 8000,
+        currency: 'INR',
+        exchangeRateUsed: 1,
+        rateSource: 'base',
+        amountInr: 8000,
+        amountPaise: 800000,
+        date: '2026-12-07',
+        payers: [{ memberId: userId, amount: 8000, amountPaise: 800000 }],
+        splitMode: 'equal',
+        splits: [userId, fRohan.id, fSneha.id, fPriya.id].map((id) => ({
+          memberId: id,
+          amount: 2000,
+          amountPaise: 200000,
+          percentage: 25,
+        })),
+        recurrence: 'none',
+      });
+
+      await get().addExpense({
+        groupId: goa.id,
+        title: 'Dinner at Beach Shack',
+        category: 'Food & Dining',
+        originalAmount: 2400,
+        currency: 'INR',
+        exchangeRateUsed: 1,
+        rateSource: 'base',
+        amountInr: 2400,
+        amountPaise: 240000,
+        date: '2026-12-08',
+        payers: [{ memberId: fSneha.id, amount: 2400, amountPaise: 240000 }],
+        splitMode: 'percentage',
+        splits: [
+          { memberId: userId, amount: 960, amountPaise: 96000, percentage: 40 },
+          { memberId: fRohan.id, amount: 720, amountPaise: 72000, percentage: 30 },
+          { memberId: fSneha.id, amount: 480, amountPaise: 48000, percentage: 20 },
+          { memberId: fPriya.id, amount: 240, amountPaise: 24000, percentage: 10 },
+        ],
+        recurrence: 'none',
+        notes: 'Custom percentage split (40% / 30% / 20% / 10%)',
+      });
+
+      await get().createChatPoll(goa.id, 'Where shall we eat tomorrow?', [
+        'Beach Cafe',
+        'Local Goan Restaurant',
+      ]);
     },
 
     importBackupJson: async (raw) => {
       try {
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed.groups)) return false;
-        const userId = get().currentUserId;
-        if (!userId) return false;
-
-        const patch: Record<string, unknown> = {};
-        if (Array.isArray(parsed.friends)) {
-          (parsed.friends as Member[]).forEach((f) => {
-            if (f.id && f.id !== userId) patch[`friends/${f.id}`] = clean(f);
+        for (const g of parsed.groups as Group[]) {
+          await get().addGroup({
+            name: g.name,
+            type: g.type ?? 'Friends',
+            emoji: g.emoji ?? '🎉',
+            coverPreset: g.coverPreset ?? 'goa-beach',
+            memberIds: g.memberIds ?? [],
+            budget: g.budget ?? 10000,
+            simplifyDebts: Boolean(g.simplifyDebts),
+            defaultSplitMode: g.defaultSplitMode ?? 'percentage',
           });
         }
-        (parsed.groups as Group[]).forEach((g) => {
-          patch[`groups/${g.id}`] = clean({
-            ...g,
-            ownerId: userId,
-            memberIds: Array.from(new Set([userId, ...(g.memberIds ?? [])])),
-          });
-        });
-        if (Array.isArray(parsed.expenses)) {
-          (parsed.expenses as Expense[]).forEach((e) => {
-            patch[`expenses/${e.id}`] = clean({ ...e, createdBy: userId });
-          });
-        }
-        if (Array.isArray(parsed.settlements)) {
-          (parsed.settlements as Settlement[]).forEach((s) => {
-            patch[`settlements/${s.id}`] = clean({ ...s, createdBy: userId });
-          });
-        }
-        await update(ref(rtdb, `users/${userId}`), patch);
         return true;
       } catch {
         return false;

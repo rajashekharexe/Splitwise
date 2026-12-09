@@ -276,7 +276,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-8">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-28 lg:pb-8">
         {nav === 'home' && (
           <HomeDashboard
             onOpenGroup={openGroup}
@@ -300,46 +300,53 @@ export default function App() {
         {nav === 'profile' && <ProfileSettingsView />}
       </main>
 
-      {/* Mobile Bottom Nav (44px+ tap targets) */}
-      <nav className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-[#131C18] border-t border-[#E5ECE8] dark:border-[#24342D] px-4 py-2 flex items-center justify-around">
+      {/* Floating Dark Pill Mobile Bottom Nav (44px+ tap targets) */}
+      <nav className="no-print lg:hidden fixed bottom-4 inset-x-4 max-w-sm mx-auto z-30 rounded-full bg-[#161D1A]/95 dark:bg-[#0F1714]/95 backdrop-blur-md border border-white/10 shadow-2xl px-2.5 py-2 flex items-center justify-between">
         <button
           onClick={() => setNav('home')}
-          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'home' ? 'text-[#10B981]' : 'text-[#6B7280]'
+          aria-label={t(locale, 'home')}
+          className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
+            nav === 'home' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
           }`}
         >
-          <Home className="w-5 h-5" /> {t(locale, 'home')}
+          <Home className="w-5 h-5" />
         </button>
         <button
           onClick={() => setNav('groups')}
-          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'groups' ? 'text-[#10B981]' : 'text-[#6B7280]'
+          aria-label={t(locale, 'groups')}
+          className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
+            nav === 'groups' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
           }`}
         >
-          <Users className="w-5 h-5" /> {t(locale, 'groups')}
+          <Users className="w-5 h-5" />
         </button>
         <button
           onClick={() => openAddExpense()}
           aria-label="Add Expense"
-          className="-mt-6 w-12 h-12 rounded-full bg-[#10B981] hover:bg-[#059669] text-white shadow-lg flex items-center justify-center cursor-pointer"
+          className="w-12 h-12 rounded-full bg-white hover:bg-[#EAF8F0] text-[#161D1A] shadow-md flex items-center justify-center cursor-pointer transition-transform active:scale-95"
         >
-          <Plus className="w-6 h-6" />
+          <Plus className="w-6 h-6 stroke-[2.5]" />
         </button>
         <button
           onClick={() => setNav('activity')}
-          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'activity' ? 'text-[#10B981]' : 'text-[#6B7280]'
+          aria-label={t(locale, 'activity')}
+          className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer relative ${
+            nav === 'activity' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
           }`}
         >
-          <Bell className="w-5 h-5" /> {t(locale, 'activity')}
+          <Bell className="w-5 h-5" />
+          {activities.length > 0 && nav !== 'activity' && (
+            <span className="w-2 h-2 rounded-full bg-[#10B981] absolute top-2.5 right-2.5" />
+          )}
         </button>
         <button
           onClick={() => setNav('profile')}
-          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'profile' ? 'text-[#10B981]' : 'text-[#6B7280]'
+          aria-label={t(locale, 'profile')}
+          className={`w-11 h-11 rounded-full flex items-center justify-center transition-all cursor-pointer ${
+            nav === 'profile' ? 'bg-[#10B981] text-white shadow-sm' : 'text-slate-300 hover:text-white'
           }`}
         >
-          <User className="w-5 h-5" /> {t(locale, 'profile')}
+          <User className="w-5 h-5" />
         </button>
       </nav>
 

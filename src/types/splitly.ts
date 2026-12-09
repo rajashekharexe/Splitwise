@@ -138,6 +138,7 @@ export interface Group {
   coverPreset: 'goa-beach' | 'city-flat' | 'mountain-trip' | 'turf-night';
   customCoverUrl?: string;
   ownerId: string;
+  inviteCode?: string;
   memberIds: string[];
   members?: Member[];
   budget: number;

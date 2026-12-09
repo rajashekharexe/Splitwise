@@ -5,7 +5,9 @@ import {
   CloudCheck,
   Home,
   LogOut,
+  Moon,
   Plus,
+  Sun,
   User,
   Users,
   WalletCards,
@@ -21,7 +23,8 @@ import { ProfileSettingsView } from './components/ProfileSettingsView';
 import { SettleUpModal } from './components/SettleUpModal';
 import { auth } from './lib/firebase';
 import { useSplitlyStore } from './store/useSplitlyStore';
-import type { DebtEdge } from './types/splitly';
+import type { DebtEdge, Expense } from './types/splitly';
+import { t } from './utils/i18n';
 
 type NavTab = 'home' | 'groups' | 'activity' | 'profile';
 
@@ -32,7 +35,11 @@ export default function App() {
     userProfile,
     groups,
     activities,
+    locale,
+    theme,
+    setTheme,
     bindUserSession,
+    refreshFxRates,
     logout,
   } = useSplitlyStore();
 
@@ -41,17 +48,23 @@ export default function App() {
 
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [splitDefaultGroup, setSplitDefaultGroup] = useState<string | undefined>(undefined);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
 
   const [settleOpen, setSettleOpen] = useState(false);
   const [settleGroup, setSettleGroup] = useState<string | undefined>(undefined);
   const [settleEdge, setSettleEdge] = useState<DebtEdge | null>(null);
 
   useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
+
+  useEffect(() => {
+    void refreshFxRates();
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       bindUserSession(fbUser);
     });
     return () => unsub();
-  }, [bindUserSession]);
+  }, [bindUserSession, refreshFxRates]);
 
   useEffect(() => {
     if (groups.length > 0 && !groups.some((g) => g.id === selectedGroupId)) {
@@ -61,12 +74,12 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F4F7F5] flex items-center justify-center">
+      <div className="min-h-screen bg-[#F4F7F5] dark:bg-[#0B120F] flex items-center justify-center">
         <div className="text-center space-y-2">
-          <div className="w-11 h-11 rounded-2xl bg-[#0F9D58] text-white flex items-center justify-center mx-auto animate-pulse">
+          <div className="w-11 h-11 rounded-2xl bg-[#10B981] text-white flex items-center justify-center mx-auto animate-pulse">
             <WalletCards className="w-6 h-6" />
           </div>
-          <div className="text-sm font-bold text-[#111827]">Connecting to Splitly Cloud...</div>
+          <div className="text-sm font-bold">Connecting to Splitly Cloud...</div>
         </div>
       </div>
     );
@@ -92,7 +105,14 @@ export default function App() {
       setNav('groups');
       return;
     }
+    setEditingExpense(null);
     setSplitDefaultGroup(groupId ?? selectedGroupId ?? groups[0]?.id);
+    setSplitModalOpen(true);
+  };
+
+  const openEditExpense = (expense: Expense) => {
+    setEditingExpense(expense);
+    setSplitDefaultGroup(expense.groupId);
     setSplitModalOpen(true);
   };
 
@@ -108,35 +128,39 @@ export default function App() {
   };
 
   const navItems: Array<{ id: NavTab; label: string; Icon: typeof Home }> = [
-    { id: 'home', label: 'Home', Icon: Home },
-    { id: 'groups', label: 'Groups', Icon: Users },
-    { id: 'activity', label: 'Activity', Icon: Bell },
-    { id: 'profile', label: 'Profile', Icon: User },
+    { id: 'home', label: t(locale, 'home'), Icon: Home },
+    { id: 'groups', label: t(locale, 'groups'), Icon: Users },
+    { id: 'activity', label: t(locale, 'activity'), Icon: Bell },
+    { id: 'profile', label: t(locale, 'profile'), Icon: User },
   ];
 
   return (
-    <div className="min-h-screen bg-[#F4F7F5] text-[#111827] flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#F4F7F5] dark:bg-[#0B120F] text-[#111827] dark:text-slate-100 flex flex-col lg:flex-row">
       <Toaster position="top-right" richColors />
 
       {/* Desktop Left Sidebar */}
-      <aside className="no-print hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-white border-r border-[#E5ECE8] p-5 sticky top-0 h-screen justify-between">
+      <aside className="no-print hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-white dark:bg-[#131C18] border-r border-[#E5ECE8] dark:border-[#24342D] p-5 sticky top-0 h-screen justify-between">
         <div className="space-y-6">
-          <button
-            onClick={() => setNav('home')}
-            className="flex items-center gap-2.5 text-left cursor-pointer"
-          >
-            <div className="w-9 h-9 rounded-xl bg-[#0F9D58] text-white flex items-center justify-center shadow-xs">
-              <WalletCards className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="text-lg font-extrabold tracking-tight text-[#111827] leading-none">
-                Splitly
+          <div className="flex items-center justify-between">
+            <button onClick={() => setNav('home')} className="flex items-center gap-2.5 text-left cursor-pointer">
+              <div className="w-9 h-9 rounded-xl bg-[#10B981] text-white flex items-center justify-center shadow-xs">
+                <WalletCards className="w-5 h-5" />
               </div>
-              <div className="text-[11px] font-semibold text-[#0F9D58] mt-0.5 inline-flex items-center gap-1">
-                <CloudCheck className="w-3 h-3" /> Cloud Synced
+              <div>
+                <div className="text-lg font-extrabold tracking-tight leading-none">Splitly</div>
+                <div className="text-[11px] font-semibold text-[#10B981] mt-0.5 inline-flex items-center gap-1">
+                  <CloudCheck className="w-3 h-3" /> Cloud Synced
+                </div>
               </div>
-            </div>
-          </button>
+            </button>
+            <button
+              onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+              aria-label="Toggle theme"
+              className="p-2 rounded-xl hover:bg-[#F4F7F5] dark:hover:bg-[#18241F] cursor-pointer"
+            >
+              {theme === 'light' ? <Moon className="w-4 h-4 text-[#5C6670]" /> : <Sun className="w-4 h-4 text-amber-400" />}
+            </button>
+          </div>
 
           <nav className="space-y-1">
             {navItems.map(({ id, label, Icon }) => (
@@ -145,8 +169,8 @@ export default function App() {
                 onClick={() => setNav(id)}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                   nav === id
-                    ? 'bg-[#EAF8F0] text-[#0B7B44]'
-                    : 'text-[#4B5563] hover:bg-[#F7FAF8] hover:text-[#111827]'
+                    ? 'bg-[#EAF8F0] dark:bg-[#10B981]/20 text-[#0B7B44] dark:text-[#34D399]'
+                    : 'text-[#4B5563] dark:text-slate-300 hover:bg-[#F7FAF8] dark:hover:bg-[#18241F]'
                 }`}
               >
                 <span className="flex items-center gap-3">
@@ -154,7 +178,7 @@ export default function App() {
                   {label}
                 </span>
                 {id === 'activity' && activities.length > 0 && (
-                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-white text-[#0B7B44] border border-[#D4EEDD]">
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-white dark:bg-[#131C18] text-[#0B7B44] dark:text-[#34D399] border border-[#D4EEDD] dark:border-[#24342D]">
                     {activities.length}
                   </span>
                 )}
@@ -162,33 +186,35 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="pt-4 border-t border-[#EFF4F1] space-y-2">
+          <div className="pt-4 border-t border-[#EFF4F1] dark:border-[#24342D] space-y-2">
             <div className="text-[11px] font-bold uppercase tracking-wider text-[#8A949E] px-2">
-              Your Groups ({groups.length})
+              Your Groups ({groups.filter((g) => !g.archived).length})
             </div>
             {groups.length === 0 ? (
               <button
                 onClick={() => setNav('groups')}
-                className="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold text-[#0F9D58] bg-[#F4FBF7] hover:bg-[#EAF8F0] cursor-pointer"
+                className="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold text-[#10B981] bg-[#F4FBF7] dark:bg-[#10B981]/10 cursor-pointer"
               >
                 + Create first group
               </button>
             ) : (
               <div className="space-y-1">
-                {groups.map((g) => (
-                  <button
-                    key={g.id}
-                    onClick={() => openGroup(g.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
-                      nav === 'groups' && selectedGroupId === g.id
-                        ? 'bg-[#F1F8F4] text-[#0B7B44]'
-                        : 'text-[#4B5563] hover:bg-[#F7FAF8]'
-                    }`}
-                  >
-                    <span>{g.emoji}</span>
-                    <span className="truncate">{g.name}</span>
-                  </button>
-                ))}
+                {groups
+                  .filter((g) => !g.archived)
+                  .map((g) => (
+                    <button
+                      key={g.id}
+                      onClick={() => openGroup(g.id)}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                        nav === 'groups' && selectedGroupId === g.id
+                          ? 'bg-[#F1F8F4] dark:bg-[#10B981]/15 text-[#0B7B44] dark:text-[#34D399]'
+                          : 'text-[#4B5563] dark:text-slate-300 hover:bg-[#F7FAF8] dark:hover:bg-[#18241F]'
+                      }`}
+                    >
+                      <span>{g.emoji}</span>
+                      <span className="truncate">{g.name}</span>
+                    </button>
+                  ))}
               </div>
             )}
           </div>
@@ -197,23 +223,21 @@ export default function App() {
         <div className="space-y-3">
           <button
             onClick={() => openAddExpense()}
-            className="w-full py-3 rounded-2xl bg-[#0F9D58] hover:bg-[#0C7E46] text-white text-sm font-bold shadow-sm flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            className="w-full py-3 rounded-2xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-bold shadow-sm flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
           >
-            <Plus className="w-4 h-4" /> Split Expense
+            <Plus className="w-4 h-4" /> {t(locale, 'splitExpense')}
           </button>
 
-          <div className="p-2.5 rounded-2xl border border-[#EFF4F1] flex items-center justify-between gap-2">
+          <div className="p-2.5 rounded-2xl border border-[#EFF4F1] dark:border-[#24342D] flex items-center justify-between gap-2">
             <button
               onClick={() => setNav('profile')}
               className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
             >
               <MemberAvatar member={userProfile ?? undefined} size="sm" />
               <div className="min-w-0">
-                <div className="text-xs font-bold text-[#111827] truncate">
-                  {userProfile?.name ?? 'User'}
-                </div>
-                <div className="text-[11px] text-[#5C6670] truncate">
-                  {userProfile?.email}
+                <div className="text-xs font-bold truncate">{userProfile?.name ?? 'User'}</div>
+                <div className="text-[11px] text-[#5C6670] dark:text-slate-400 truncate">
+                  {userProfile?.email || 'Cloud Account'}
                 </div>
               </div>
             </button>
@@ -221,7 +245,7 @@ export default function App() {
               onClick={() => void logout()}
               title="Sign out"
               aria-label="Sign out"
-              className="p-1.5 rounded-lg text-[#6B7280] hover:text-[#C92A1E] hover:bg-[#FFF1EF] cursor-pointer shrink-0"
+              className="p-1.5 rounded-lg text-[#6B7280] hover:text-[#C92A1E] cursor-pointer shrink-0"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -230,20 +254,20 @@ export default function App() {
       </aside>
 
       {/* Mobile Top Bar */}
-      <header className="no-print lg:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-[#E5ECE8] px-4 py-3 flex items-center justify-between">
+      <header className="no-print lg:hidden sticky top-0 z-30 bg-white/95 dark:bg-[#131C18]/95 backdrop-blur-xs border-b border-[#E5ECE8] dark:border-[#24342D] px-4 py-3 flex items-center justify-between">
         <button onClick={() => setNav('home')} className="flex items-center gap-2 cursor-pointer">
-          <div className="w-8 h-8 rounded-lg bg-[#0F9D58] text-white flex items-center justify-center">
+          <div className="w-8 h-8 rounded-lg bg-[#10B981] text-white flex items-center justify-center">
             <WalletCards className="w-4 h-4" />
           </div>
-          <span className="text-base font-extrabold text-[#111827]">Splitly</span>
+          <span className="text-base font-extrabold">Splitly</span>
         </button>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setNav('activity')}
-            aria-label="Activity"
-            className="p-2 rounded-full hover:bg-[#F4F7F5] text-[#374151] cursor-pointer"
+            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+            aria-label="Toggle theme"
+            className="p-2 rounded-full hover:bg-[#F4F7F5] dark:hover:bg-[#18241F] cursor-pointer"
           >
-            <Bell className="w-5 h-5" />
+            {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
           </button>
           <button onClick={() => setNav('profile')} className="cursor-pointer">
             <MemberAvatar member={userProfile ?? undefined} size="sm" />
@@ -268,6 +292,7 @@ export default function App() {
             selectedGroupId={selectedGroupId}
             onSelectGroup={setSelectedGroupId}
             onOpenAddExpense={(gId) => openAddExpense(gId)}
+            onEditExpense={openEditExpense}
             onOpenSettleUp={(gId, edge) => openSettleUp(gId, edge)}
           />
         )}
@@ -275,53 +300,57 @@ export default function App() {
         {nav === 'profile' && <ProfileSettingsView />}
       </main>
 
-      {/* Mobile Bottom Nav with Center + FAB */}
-      <nav className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-[#E5ECE8] px-4 py-2 flex items-center justify-around">
+      {/* Mobile Bottom Nav (44px+ tap targets) */}
+      <nav className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-[#131C18] border-t border-[#E5ECE8] dark:border-[#24342D] px-4 py-2 flex items-center justify-around">
         <button
           onClick={() => setNav('home')}
-          className={`flex flex-col items-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'home' ? 'text-[#0F9D58]' : 'text-[#6B7280]'
+          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+            nav === 'home' ? 'text-[#10B981]' : 'text-[#6B7280]'
           }`}
         >
-          <Home className="w-5 h-5" /> Home
+          <Home className="w-5 h-5" /> {t(locale, 'home')}
         </button>
         <button
           onClick={() => setNav('groups')}
-          className={`flex flex-col items-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'groups' ? 'text-[#0F9D58]' : 'text-[#6B7280]'
+          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+            nav === 'groups' ? 'text-[#10B981]' : 'text-[#6B7280]'
           }`}
         >
-          <Users className="w-5 h-5" /> Groups
+          <Users className="w-5 h-5" /> {t(locale, 'groups')}
         </button>
         <button
           onClick={() => openAddExpense()}
           aria-label="Add Expense"
-          className="-mt-6 w-12 h-12 rounded-full bg-[#0F9D58] hover:bg-[#0C7E46] text-white shadow-lg flex items-center justify-center cursor-pointer"
+          className="-mt-6 w-12 h-12 rounded-full bg-[#10B981] hover:bg-[#059669] text-white shadow-lg flex items-center justify-center cursor-pointer"
         >
           <Plus className="w-6 h-6" />
         </button>
         <button
           onClick={() => setNav('activity')}
-          className={`flex flex-col items-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'activity' ? 'text-[#0F9D58]' : 'text-[#6B7280]'
+          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+            nav === 'activity' ? 'text-[#10B981]' : 'text-[#6B7280]'
           }`}
         >
-          <Bell className="w-5 h-5" /> Activity
+          <Bell className="w-5 h-5" /> {t(locale, 'activity')}
         </button>
         <button
           onClick={() => setNav('profile')}
-          className={`flex flex-col items-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
-            nav === 'profile' ? 'text-[#0F9D58]' : 'text-[#6B7280]'
+          className={`min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+            nav === 'profile' ? 'text-[#10B981]' : 'text-[#6B7280]'
           }`}
         >
-          <User className="w-5 h-5" /> Profile
+          <User className="w-5 h-5" /> {t(locale, 'profile')}
         </button>
       </nav>
 
       <AdvancedSplitModal
         open={splitModalOpen}
         defaultGroupId={splitDefaultGroup}
-        onClose={() => setSplitModalOpen(false)}
+        editExpense={editingExpense}
+        onClose={() => {
+          setSplitModalOpen(false);
+          setEditingExpense(null);
+        }}
       />
       <SettleUpModal
         open={settleOpen}

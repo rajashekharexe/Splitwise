@@ -1,56 +1,73 @@
-import {
-  collection,
-  doc,
-  onSnapshot,
-  query,
-  setDoc,
-  updateDoc,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
 import { signOut, type User as FirebaseUser } from 'firebase/auth';
+import { onValue, ref, set, update, type Unsubscribe } from 'firebase/database';
 import { create } from 'zustand';
-import { auth, db } from '../lib/firebase';
+import { auth, rtdb } from '../lib/firebase';
 import type {
   ActivityEntry,
   ChatMessage,
   CurrencyCode,
   Expense,
   Group,
+  LocaleCode,
   Member,
   Settlement,
+  ThemeMode,
 } from '../types/splitly';
-import { getUserExpenseDelta } from '../utils/math';
+import {
+  DEFAULT_CURRENCY_META,
+  fetchLiveFxRates,
+  getUserExpenseDelta,
+  isDuplicateSettlement,
+  parseCsvExpenses,
+  toPaise,
+} from '../utils/math';
 
 interface SplitlyState {
   authReady: boolean;
   syncing: boolean;
+  syncError: string | null;
   currentUserId: string;
   defaultCurrency: CurrencyCode;
+  locale: LocaleCode;
+  theme: ThemeMode;
+  fxRates: Record<CurrencyCode, number>;
+  fxSource: 'ecb-live' | 'cached';
+
   userProfile: Member | null;
   friends: Member[];
-  members: Member[]; // combined [userProfile, ...friends]
+  members: Member[];
   groups: Group[];
   expenses: Expense[];
   settlements: Settlement[];
   messages: ChatMessage[];
   activities: ActivityEntry[];
 
-  // Lifecycle
   bindUserSession: (fbUser: FirebaseUser | null) => void;
+  refreshFxRates: () => Promise<void>;
   logout: () => Promise<void>;
+  setLocale: (l: LocaleCode) => void;
+  setTheme: (t: ThemeMode) => void;
 
-  // Firestore-backed Actions
   addExpense: (exp: Omit<Expense, 'id' | 'createdAt' | 'createdBy' | 'comments'>) => Promise<Expense>;
+  updateExpense: (expenseId: string, patch: Partial<Expense>) => Promise<void>;
   softDeleteExpense: (expenseId: string) => Promise<void>;
   restoreExpense: (expenseId: string) => Promise<void>;
   toggleExpenseLock: (expenseId: string) => Promise<void>;
   addExpenseComment: (expenseId: string, text: string) => Promise<void>;
+  toggleExpenseReaction: (expenseId: string, emoji: string) => Promise<void>;
 
-  recordSettlement: (s: Omit<Settlement, 'id' | 'createdAt' | 'createdBy'>) => Promise<void>;
+  recordSettlement: (
+    s: Omit<Settlement, 'id' | 'createdAt' | 'createdBy' | 'idempotencyKey'> & {
+      idempotencyKey?: string;
+    }
+  ) => Promise<'recorded' | 'duplicate'>;
+  confirmSettlement: (settlementId: string) => Promise<void>;
 
-  addGroup: (g: Omit<Group, 'id' | 'createdAt' | 'ownerId' | 'memberUids'>) => Promise<Group>;
+  addGroup: (g: Omit<Group, 'id' | 'createdAt' | 'ownerId'>) => Promise<Group>;
   updateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
+  togglePinGroup: (groupId: string) => Promise<void>;
+  toggleArchiveGroup: (groupId: string) => Promise<void>;
+  removeGroupMember: (groupId: string, memberId: string) => Promise<void>;
   toggleSimplifyDebts: (groupId: string) => Promise<void>;
 
   addFriend: (name: string, email: string, upiId: string) => Promise<Member>;
@@ -62,13 +79,15 @@ interface SplitlyState {
   votePoll: (messageId: string, optionId: string) => Promise<void>;
   toggleMessageReaction: (messageId: string, emoji: string) => Promise<void>;
 
+  loadDemoData: () => Promise<void>;
   importBackupJson: (raw: string) => Promise<boolean>;
+  importCsvToGroup: (groupId: string, rawCsv: string) => Promise<number>;
 }
 
 const uid = (prefix: string) => `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-const AVATAR_PALETTE = ['#0F9D58', '#2563EB', '#DB2777', '#D97706', '#7C3AED', '#0891B2', '#DC2626'];
+const AVATAR_PALETTE = ['#10B981', '#2563EB', '#DB2777', '#D97706', '#7C3AED', '#0891B2', '#DC2626'];
 
-function stripUndefined<T>(obj: T): T {
+function clean<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
 
@@ -81,48 +100,22 @@ function makeInitials(name: string): string {
     .slice(0, 2);
 }
 
-// Active Firestore listener teardown registry
-let rootUnsubs: Unsubscribe[] = [];
-const groupSubUnsubs = new Map<string, Unsubscribe[]>();
-const expensesByGroup = new Map<string, Expense[]>();
-const settlementsByGroup = new Map<string, Settlement[]>();
-const messagesByGroup = new Map<string, ChatMessage[]>();
-const activitiesByGroup = new Map<string, ActivityEntry[]>();
-
-function cleanupAllListeners() {
-  rootUnsubs.forEach((u) => u());
-  rootUnsubs = [];
-  groupSubUnsubs.forEach((arr) => arr.forEach((u) => u()));
-  groupSubUnsubs.clear();
-  expensesByGroup.clear();
-  settlementsByGroup.clear();
-  messagesByGroup.clear();
-  activitiesByGroup.clear();
+function objToList<T>(val: Record<string, T> | T[] | null | undefined): T[] {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.filter(Boolean);
+  return Object.values(val).filter(Boolean);
 }
 
-export const useSplitlyStore = create<SplitlyState>((set, get) => {
-  const flushCombined = () => {
-    const allExpenses = Array.from(expensesByGroup.values())
-      .flat()
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const allSettlements = Array.from(settlementsByGroup.values())
-      .flat()
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const allMessages = Array.from(messagesByGroup.values())
-      .flat()
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const allActivities = Array.from(activitiesByGroup.values())
-      .flat()
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+let activeUnsub: Unsubscribe | null = null;
 
-    set({
-      expenses: allExpenses,
-      settlements: allSettlements,
-      messages: allMessages,
-      activities: allActivities,
-    });
-  };
+function detachListener() {
+  if (activeUnsub) {
+    activeUnsub();
+    activeUnsub = null;
+  }
+}
 
+export const useSplitlyStore = create<SplitlyState>((setStore, get) => {
   const recomputeMembers = (profile: Member | null, friends: Member[], groups: Group[]) => {
     const byId = new Map<string, Member>();
     if (profile) byId.set(profile.id, profile);
@@ -134,8 +127,20 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
   return {
     authReady: false,
     syncing: false,
+    syncError: null,
     currentUserId: '',
     defaultCurrency: 'INR',
+    locale: (typeof localStorage !== 'undefined' && (localStorage.getItem('splitly-locale') as LocaleCode)) || 'en',
+    theme: (typeof localStorage !== 'undefined' && (localStorage.getItem('splitly-theme') as ThemeMode)) || 'light',
+    fxRates: {
+      INR: 1,
+      USD: DEFAULT_CURRENCY_META.USD.toInr,
+      EUR: DEFAULT_CURRENCY_META.EUR.toInr,
+      GBP: DEFAULT_CURRENCY_META.GBP.toInr,
+      AED: DEFAULT_CURRENCY_META.AED.toInr,
+    },
+    fxSource: 'cached',
+
     userProfile: null,
     friends: [],
     members: [],
@@ -145,13 +150,32 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
     messages: [],
     activities: [],
 
+    refreshFxRates: async () => {
+      const res = await fetchLiveFxRates();
+      setStore({ fxRates: res.ratesToInr, fxSource: res.source });
+    },
+
+    setLocale: (locale) => {
+      try { localStorage.setItem('splitly-locale', locale); } catch {}
+      setStore({ locale });
+    },
+
+    setTheme: (theme) => {
+      try { localStorage.setItem('splitly-theme', theme); } catch {}
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('dark', theme === 'dark');
+      }
+      setStore({ theme });
+    },
+
     bindUserSession: (fbUser) => {
-      cleanupAllListeners();
+      detachListener();
 
       if (!fbUser) {
-        set({
+        setStore({
           authReady: true,
           syncing: false,
+          syncError: null,
           currentUserId: '',
           userProfile: null,
           friends: [],
@@ -168,149 +192,126 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
       const userUid = fbUser.uid;
       const defaultName =
         fbUser.displayName?.trim() ||
-        (fbUser.email ? fbUser.email.split('@')[0] : 'Guest User');
+        (fbUser.email ? fbUser.email.split('@')[0] : 'Guest');
       const now = new Date().toISOString();
       const fallbackProfile: Member = {
         id: userUid,
         name: defaultName,
-        email: fbUser.email ?? 'guest@splitly.app',
+        email: fbUser.email ?? '',
         upiId: `${defaultName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'user'}@upi`,
-        avatarBg: '#0F9D58',
+        avatarBg: '#10B981',
         initials: makeInitials(defaultName),
         isCurrentUser: true,
       };
 
-      set({
+      setStore({
         authReady: true,
         syncing: true,
+        syncError: null,
         currentUserId: userUid,
         userProfile: fallbackProfile,
         members: [fallbackProfile],
       });
 
-      // 1. User Profile listener (+ ensure doc exists)
-      const userRef = doc(db, 'users', userUid);
-      const unsubUser = onSnapshot(userRef, (snap) => {
-        if (!snap.exists()) {
-          void setDoc(userRef, {
-            uid: userUid,
-            name: fallbackProfile.name,
-            email: fallbackProfile.email,
-            upiId: fallbackProfile.upiId,
-            avatarBg: fallbackProfile.avatarBg,
-            initials: fallbackProfile.initials,
-            defaultCurrency: 'INR',
-            createdAt: now,
-            updatedAt: now,
-          });
-          return;
-        }
-        const d = snap.data();
-        const profile: Member = {
-          id: userUid,
-          name: d.name || fallbackProfile.name,
-          email: d.email || fallbackProfile.email,
-          upiId: d.upiId || fallbackProfile.upiId,
-          avatarBg: d.avatarBg || '#0F9D58',
-          initials: d.initials || makeInitials(d.name || fallbackProfile.name),
-          isCurrentUser: true,
-        };
-        set((state) => ({
-          userProfile: profile,
-          defaultCurrency: (d.defaultCurrency as CurrencyCode) || 'INR',
-          members: recomputeMembers(profile, state.friends, state.groups),
-          syncing: false,
-        }));
-      });
+      const userRootRef = ref(rtdb, `users/${userUid}`);
+      activeUnsub = onValue(
+        userRootRef,
+        (snapshot) => {
+          const data = snapshot.val() as {
+            profile?: Member & { defaultCurrency?: CurrencyCode };
+            friends?: Record<string, Member>;
+            groups?: Record<string, Group>;
+            expenses?: Record<string, Expense>;
+            settlements?: Record<string, Settlement>;
+            messages?: Record<string, ChatMessage>;
+            activities?: Record<string, ActivityEntry>;
+          } | null;
 
-      // 2. Friends listener
-      const unsubFriends = onSnapshot(collection(db, 'users', userUid, 'friends'), (snap) => {
-        const list = snap.docs.map((d) => ({ ...(d.data() as Member), id: d.id }));
-        set((state) => ({
-          friends: list,
-          members: recomputeMembers(state.userProfile, list, state.groups),
-        }));
-      });
-
-      // 3. Groups listener (where memberUids contains userUid)
-      const groupsQuery = query(
-        collection(db, 'groups'),
-        where('memberUids', 'array-contains', userUid)
-      );
-      const unsubGroups = onSnapshot(groupsQuery, (snap) => {
-        const groupsList = snap.docs
-          .map((d) => {
-            const data = d.data() as Group;
-            const roster = Array.isArray(data.members) ? data.members : [];
-            const derivedIds =
-              Array.isArray(data.memberIds) && data.memberIds.length > 0
-                ? data.memberIds
-                : roster.map((m) => m.id);
-            return { ...data, id: d.id, memberIds: derivedIds };
-          })
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
-        const activeIds = new Set(groupsList.map((g) => g.id));
-
-        // Remove stale group listeners
-        for (const [gId, unsubs] of groupSubUnsubs.entries()) {
-          if (!activeIds.has(gId)) {
-            unsubs.forEach((u) => u());
-            groupSubUnsubs.delete(gId);
-            expensesByGroup.delete(gId);
-            settlementsByGroup.delete(gId);
-            messagesByGroup.delete(gId);
-            activitiesByGroup.delete(gId);
+          if (!data || !data.profile) {
+            void set(ref(rtdb, `users/${userUid}/profile`), {
+              ...fallbackProfile,
+              defaultCurrency: 'INR',
+              createdAt: now,
+              updatedAt: now,
+            });
           }
+
+          const profile: Member = data?.profile
+            ? {
+                ...fallbackProfile,
+                ...data.profile,
+                id: userUid,
+                isCurrentUser: true,
+              }
+            : fallbackProfile;
+
+          const friends = objToList(data?.friends);
+          const groups = objToList(data?.groups)
+            .map((g) => ({
+              ...g,
+              memberIds: Array.isArray(g.memberIds) && g.memberIds.length > 0 ? g.memberIds : [userUid],
+            }))
+            .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.createdAt.localeCompare(a.createdAt));
+
+          const expenses = objToList(data?.expenses)
+            .map((e) => ({
+              ...e,
+              comments: Array.isArray(e.comments) ? e.comments : [],
+              reactions: Array.isArray(e.reactions) ? e.reactions : [],
+              payers: Array.isArray(e.payers) ? e.payers : [],
+              splits: Array.isArray(e.splits) ? e.splits : [],
+              amountPaise: e.amountPaise ?? toPaise(e.amountInr),
+              exchangeRateUsed: e.exchangeRateUsed ?? 1,
+              rateSource: e.rateSource ?? 'base',
+            }))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+          const settlements = objToList(data?.settlements)
+            .map((s) => ({ ...s, amountPaise: s.amountPaise ?? toPaise(s.amountInr) }))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+          const messages = objToList(data?.messages)
+            .map((m) => ({
+              ...m,
+              reactions: Array.isArray(m.reactions) ? m.reactions : [],
+              poll: m.poll
+                ? {
+                    ...m.poll,
+                    options: (m.poll.options ?? []).map((o) => ({
+                      ...o,
+                      voterIds: Array.isArray(o.voterIds) ? o.voterIds : [],
+                    })),
+                  }
+                : undefined,
+            }))
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+          const activities = objToList(data?.activities).sort((a, b) =>
+            b.createdAt.localeCompare(a.createdAt)
+          );
+
+          setStore({
+            userProfile: profile,
+            defaultCurrency: (data?.profile?.defaultCurrency as CurrencyCode) || 'INR',
+            friends,
+            groups,
+            expenses,
+            settlements,
+            messages,
+            activities,
+            members: recomputeMembers(profile, friends, groups),
+            syncing: false,
+            syncError: null,
+          });
+        },
+        (err) => {
+          setStore({ syncing: false, syncError: err.message });
         }
-
-        // Attach subcollection listeners for each new group
-        for (const g of groupsList) {
-          if (groupSubUnsubs.has(g.id)) continue;
-          const uExp = onSnapshot(collection(db, 'groups', g.id, 'expenses'), (s) => {
-            expensesByGroup.set(
-              g.id,
-              s.docs.map((x) => ({ ...(x.data() as Expense), id: x.id, groupId: g.id }))
-            );
-            flushCombined();
-          });
-          const uSet = onSnapshot(collection(db, 'groups', g.id, 'settlements'), (s) => {
-            settlementsByGroup.set(
-              g.id,
-              s.docs.map((x) => ({ ...(x.data() as Settlement), id: x.id, groupId: g.id }))
-            );
-            flushCombined();
-          });
-          const uMsg = onSnapshot(collection(db, 'groups', g.id, 'messages'), (s) => {
-            messagesByGroup.set(
-              g.id,
-              s.docs.map((x) => ({ ...(x.data() as ChatMessage), id: x.id, groupId: g.id }))
-            );
-            flushCombined();
-          });
-          const uAct = onSnapshot(collection(db, 'groups', g.id, 'activities'), (s) => {
-            activitiesByGroup.set(
-              g.id,
-              s.docs.map((x) => ({ ...(x.data() as ActivityEntry), id: x.id, groupId: g.id }))
-            );
-            flushCombined();
-          });
-          groupSubUnsubs.set(g.id, [uExp, uSet, uMsg, uAct]);
-        }
-
-        set((state) => ({
-          groups: groupsList,
-          members: recomputeMembers(state.userProfile, state.friends, groupsList),
-          syncing: false,
-        }));
-        flushCombined();
-      });
-
-      rootUnsubs = [unsubUser, unsubFriends, unsubGroups];
+      );
     },
 
     logout: async () => {
-      cleanupAllListeners();
+      detachListener();
       await signOut(auth);
     },
 
@@ -318,132 +319,184 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
       const userId = get().currentUserId;
       const now = new Date().toISOString();
       const expId = uid('exp');
-      const created: Expense = stripUndefined({
+      const created: Expense = clean({
         ...input,
         id: expId,
+        amountPaise: input.amountPaise ?? toPaise(input.amountInr),
         createdBy: userId,
         createdAt: now,
         locked: false,
         deleted: false,
         comments: [],
+        reactions: [],
       });
-
-      await setDoc(doc(db, 'groups', created.groupId, 'expenses', expId), created);
 
       const delta = getUserExpenseDelta(created, userId);
       const groupName = get().groups.find((g) => g.id === created.groupId)?.name ?? 'Group';
       const actId = uid('act');
-      const activity: ActivityEntry = stripUndefined({
-        id: actId,
-        type: 'expense_added',
-        groupId: created.groupId,
-        expenseId: expId,
-        title: created.title,
-        subtitle: `${groupName} · ${created.splitMode} split (₹${created.amountInr.toLocaleString('en-IN')})`,
-        amountDelta: delta,
-        createdBy: userId,
-        createdAt: now,
-      });
-      await setDoc(doc(db, 'groups', created.groupId, 'activities', actId), activity);
-
       const msgId = uid('m');
-      const chatCard: ChatMessage = stripUndefined({
-        id: msgId,
-        groupId: created.groupId,
-        senderId: userId,
-        expenseId: expId,
-        reactions: [],
-        createdAt: now,
-      });
-      await setDoc(doc(db, 'groups', created.groupId, 'messages', msgId), chatCard);
 
+      await update(ref(rtdb, `users/${userId}`), {
+        [`expenses/${expId}`]: created,
+        [`activities/${actId}`]: clean({
+          id: actId,
+          type: 'expense_added',
+          groupId: created.groupId,
+          expenseId: expId,
+          title: created.title,
+          subtitle: `${groupName} · ${created.splitMode} split (₹${created.amountInr.toLocaleString('en-IN')})`,
+          amountDelta: delta,
+          createdBy: userId,
+          createdAt: now,
+        }),
+        [`messages/${msgId}`]: clean({
+          id: msgId,
+          groupId: created.groupId,
+          senderId: userId,
+          expenseId: expId,
+          reactions: [],
+          createdAt: now,
+        }),
+      });
       return created;
     },
 
+    updateExpense: async (expenseId, patch) => {
+      const userId = get().currentUserId;
+      const existing = get().expenses.find((e) => e.id === expenseId);
+      if (!existing || existing.locked) return;
+      const now = new Date().toISOString();
+      const merged: Expense = clean({
+        ...existing,
+        ...patch,
+        id: existing.id,
+        updatedAt: now,
+      });
+      const actId = uid('act');
+      await update(ref(rtdb, `users/${userId}`), {
+        [`expenses/${expenseId}`]: merged,
+        [`activities/${actId}`]: clean({
+          id: actId,
+          type: 'expense_edited',
+          groupId: merged.groupId,
+          expenseId: merged.id,
+          title: `Edited "${merged.title}"`,
+          subtitle: `Updated to ₹${merged.amountInr.toLocaleString('en-IN')} (${merged.splitMode})`,
+          createdBy: userId,
+          createdAt: now,
+        }),
+      });
+    },
+
     softDeleteExpense: async (expenseId) => {
+      const userId = get().currentUserId;
       const exp = get().expenses.find((e) => e.id === expenseId);
       if (!exp || exp.locked) return;
-      const userId = get().currentUserId;
       const now = new Date().toISOString();
-      await updateDoc(doc(db, 'groups', exp.groupId, 'expenses', exp.id), { deleted: true });
       const actId = uid('act');
-      await setDoc(
-        doc(db, 'groups', exp.groupId, 'activities', actId),
-        stripUndefined({
+      await update(ref(rtdb, `users/${userId}`), {
+        [`expenses/${expenseId}/deleted`]: true,
+        [`activities/${actId}`]: clean({
           id: actId,
           type: 'expense_deleted',
           groupId: exp.groupId,
           expenseId: exp.id,
           title: `Deleted "${exp.title}"`,
-          subtitle: 'Restore anytime from Deleted tab',
+          subtitle: 'One-tap restore available in Deleted tab',
           createdBy: userId,
           createdAt: now,
-        })
-      );
+        }),
+      });
     },
 
     restoreExpense: async (expenseId) => {
+      const userId = get().currentUserId;
       const exp = get().expenses.find((e) => e.id === expenseId);
       if (!exp) return;
-      const userId = get().currentUserId;
       const now = new Date().toISOString();
-      await updateDoc(doc(db, 'groups', exp.groupId, 'expenses', exp.id), { deleted: false });
       const actId = uid('act');
-      await setDoc(
-        doc(db, 'groups', exp.groupId, 'activities', actId),
-        stripUndefined({
+      await update(ref(rtdb, `users/${userId}`), {
+        [`expenses/${expenseId}/deleted`]: false,
+        [`activities/${actId}`]: clean({
           id: actId,
           type: 'expense_restored',
           groupId: exp.groupId,
           expenseId: exp.id,
           title: `Restored "${exp.title}"`,
-          subtitle: `₹${exp.amountInr.toLocaleString('en-IN')} added back to ledger`,
+          subtitle: `₹${exp.amountInr.toLocaleString('en-IN')} returned to ledger`,
           createdBy: userId,
           createdAt: now,
-        })
-      );
+        }),
+      });
     },
 
     toggleExpenseLock: async (expenseId) => {
+      const userId = get().currentUserId;
       const exp = get().expenses.find((e) => e.id === expenseId);
       if (!exp) return;
-      await updateDoc(doc(db, 'groups', exp.groupId, 'expenses', exp.id), { locked: !exp.locked });
+      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/locked`), !exp.locked);
     },
 
     addExpenseComment: async (expenseId, text) => {
       const trimmed = text.trim();
+      const userId = get().currentUserId;
       const exp = get().expenses.find((e) => e.id === expenseId);
       if (!trimmed || !exp) return;
-      const userId = get().currentUserId;
-      const updated = [
+      const next = [
         ...exp.comments,
         { id: uid('c'), memberId: userId, text: trimmed, createdAt: new Date().toISOString() },
       ];
-      await updateDoc(doc(db, 'groups', exp.groupId, 'expenses', exp.id), { comments: updated });
+      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/comments`), next);
+    },
+
+    toggleExpenseReaction: async (expenseId, emoji) => {
+      const userId = get().currentUserId;
+      const exp = get().expenses.find((e) => e.id === expenseId);
+      if (!exp) return;
+      const list = exp.reactions ?? [];
+      const existing = list.find((r) => r.emoji === emoji);
+      let next = list;
+      if (!existing) next = [...list, { emoji, memberIds: [userId] }];
+      else {
+        const has = existing.memberIds.includes(userId);
+        const ids = has ? existing.memberIds.filter((i) => i !== userId) : [...existing.memberIds, userId];
+        next = ids.length ? list.map((r) => (r.emoji === emoji ? { ...r, memberIds: ids } : r)) : list.filter((r) => r.emoji !== emoji);
+      }
+      await set(ref(rtdb, `users/${userId}/expenses/${expenseId}/reactions`), next);
     },
 
     recordSettlement: async (input) => {
       const userId = get().currentUserId;
+      const idempotencyKey =
+        input.idempotencyKey ||
+        `${input.groupId}-${input.fromMemberId}-${input.toMemberId}-${toPaise(input.amountInr)}-${input.date}-${Math.floor(Date.now() / 60000)}`;
+
+      if (isDuplicateSettlement(get().settlements, idempotencyKey)) {
+        return 'duplicate';
+      }
+
       const now = new Date().toISOString();
       const sId = uid('set');
-      const s: Settlement = stripUndefined({
+      const s: Settlement = clean({
         ...input,
         id: sId,
+        idempotencyKey,
+        amountPaise: input.amountPaise ?? toPaise(input.amountInr),
+        confirmedByReceiver: input.toMemberId === userId,
         createdBy: userId,
         createdAt: now,
       });
-      await setDoc(doc(db, 'groups', s.groupId, 'settlements', sId), s);
 
       const members = get().members;
       const fromName = members.find((m) => m.id === s.fromMemberId)?.name ?? 'Member';
       const toName = members.find((m) => m.id === s.toMemberId)?.name ?? 'Member';
-      const delta =
-        s.toMemberId === userId ? s.amountInr : s.fromMemberId === userId ? -s.amountInr : 0;
-
+      const delta = s.toMemberId === userId ? s.amountInr : s.fromMemberId === userId ? -s.amountInr : 0;
       const actId = uid('act');
-      await setDoc(
-        doc(db, 'groups', s.groupId, 'activities', actId),
-        stripUndefined({
+      const msgId = uid('m');
+
+      await update(ref(rtdb, `users/${userId}`), {
+        [`settlements/${sId}`]: s,
+        [`activities/${actId}`]: clean({
           id: actId,
           type: 'settlement',
           groupId: s.groupId,
@@ -452,21 +505,22 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
           amountDelta: delta,
           createdBy: userId,
           createdAt: now,
-        })
-      );
-
-      const msgId = uid('m');
-      await setDoc(
-        doc(db, 'groups', s.groupId, 'messages', msgId),
-        stripUndefined({
+        }),
+        [`messages/${msgId}`]: clean({
           id: msgId,
           groupId: s.groupId,
           senderId: userId,
           text: `${fromName} settled ₹${s.amountInr.toLocaleString('en-IN')} with ${toName} via ${s.method} ✅`,
           reactions: [],
           createdAt: now,
-        })
-      );
+        }),
+      });
+      return 'recorded';
+    },
+
+    confirmSettlement: async (settlementId) => {
+      const userId = get().currentUserId;
+      await set(ref(rtdb, `users/${userId}/settlements/${settlementId}/confirmedByReceiver`), true);
     },
 
     addGroup: async (input) => {
@@ -474,28 +528,26 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
       const now = new Date().toISOString();
       const gId = uid('g');
       const allMembers = get().members;
-      const uniqueMemberIds = Array.from(new Set([userId, ...input.memberIds]));
-      const memberRoster = uniqueMemberIds
+      const uniqueIds = Array.from(new Set([userId, ...input.memberIds]));
+      const roster = uniqueIds
         .map((id) => allMembers.find((m) => m.id === id))
         .filter((m): m is Member => Boolean(m));
 
-      const { memberIds: _ignoreIds, ...restInput } = input;
-      const firestoreDoc = stripUndefined({
-        ...restInput,
+      const created: Group = clean({
+        ...input,
         id: gId,
         ownerId: userId,
-        memberUids: [userId],
-        members: memberRoster,
+        memberIds: uniqueIds,
+        members: roster,
+        pinned: false,
+        archived: false,
         createdAt: now,
       });
 
-      await setDoc(doc(db, 'groups', gId), firestoreDoc);
-      const created: Group = { ...firestoreDoc, memberIds: uniqueMemberIds };
-
       const actId = uid('act');
-      await setDoc(
-        doc(db, 'groups', gId, 'activities', actId),
-        stripUndefined({
+      await update(ref(rtdb, `users/${userId}`), {
+        [`groups/${gId}`]: created,
+        [`activities/${actId}`]: clean({
           id: actId,
           type: 'group_created',
           groupId: gId,
@@ -503,36 +555,63 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
           subtitle: `${created.memberIds.length} members · Budget ₹${created.budget.toLocaleString('en-IN')}`,
           createdBy: userId,
           createdAt: now,
-        })
-      );
+        }),
+      });
       return created;
     },
 
     updateGroup: async (groupId, patch) => {
-      const { memberIds: _ignoreIds, ...cleanPatch } = patch;
-      await updateDoc(doc(db, 'groups', groupId), stripUndefined(cleanPatch));
+      const userId = get().currentUserId;
+      await update(ref(rtdb, `users/${userId}/groups/${groupId}`), clean(patch));
+    },
+
+    togglePinGroup: async (groupId) => {
+      const userId = get().currentUserId;
+      const g = get().groups.find((x) => x.id === groupId);
+      if (!g) return;
+      await set(ref(rtdb, `users/${userId}/groups/${groupId}/pinned`), !g.pinned);
+    },
+
+    toggleArchiveGroup: async (groupId) => {
+      const userId = get().currentUserId;
+      const g = get().groups.find((x) => x.id === groupId);
+      if (!g) return;
+      await set(ref(rtdb, `users/${userId}/groups/${groupId}/archived`), !g.archived);
+    },
+
+    removeGroupMember: async (groupId, memberId) => {
+      const userId = get().currentUserId;
+      const g = get().groups.find((x) => x.id === groupId);
+      if (!g || memberId === userId) return;
+      const nextIds = g.memberIds.filter((id) => id !== memberId);
+      const nextRoster = (g.members ?? []).filter((m) => m.id !== memberId);
+      await update(ref(rtdb, `users/${userId}/groups/${groupId}`), {
+        memberIds: nextIds,
+        members: nextRoster,
+      });
     },
 
     toggleSimplifyDebts: async (groupId) => {
-      const grp = get().groups.find((g) => g.id === groupId);
-      if (!grp) return;
-      await updateDoc(doc(db, 'groups', groupId), { simplifyDebts: !grp.simplifyDebts });
+      const userId = get().currentUserId;
+      const g = get().groups.find((x) => x.id === groupId);
+      if (!g) return;
+      await set(ref(rtdb, `users/${userId}/groups/${groupId}/simplifyDebts`), !g.simplifyDebts);
     },
 
     addFriend: async (name, email, upiId) => {
       const userId = get().currentUserId;
-      const clean = name.trim();
+      const cleanName = name.trim();
       const fId = uid('fr');
       const member: Member = {
         id: fId,
-        name: clean,
-        email: email.trim() || `${clean.toLowerCase().replace(/[^a-z0-9]/g, '') || 'friend'}@splitly.app`,
-        upiId: upiId.trim() || `${clean.toLowerCase().replace(/[^a-z0-9]/g, '') || 'friend'}@upi`,
+        name: cleanName,
+        email: email.trim() || `${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'friend'}@splitly.app`,
+        upiId: upiId.trim() || `${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'friend'}@upi`,
         avatarBg: AVATAR_PALETTE[(get().members.length + 1) % AVATAR_PALETTE.length],
-        initials: makeInitials(clean),
+        initials: makeInitials(cleanName),
         createdAt: new Date().toISOString(),
       };
-      await setDoc(doc(db, 'users', userId, 'friends', fId), member);
+      await set(ref(rtdb, `users/${userId}/friends/${fId}`), member);
       return member;
     },
 
@@ -542,7 +621,7 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
       if (!userId || !profile) return;
       const nextName = name.trim() || profile.name;
       const nextUpi = upiId.trim() || profile.upiId;
-      await updateDoc(doc(db, 'users', userId), {
+      await update(ref(rtdb, `users/${userId}/profile`), {
         name: nextName,
         upiId: nextUpi,
         initials: makeInitials(nextName),
@@ -553,20 +632,17 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
     setDefaultCurrency: async (defaultCurrency) => {
       const userId = get().currentUserId;
       if (!userId) return;
-      await updateDoc(doc(db, 'users', userId), {
-        defaultCurrency,
-        updatedAt: new Date().toISOString(),
-      });
+      await update(ref(rtdb, `users/${userId}/profile`), { defaultCurrency });
     },
 
     sendChatMessage: async (groupId, text) => {
       const trimmed = text.trim();
-      if (!trimmed) return;
       const userId = get().currentUserId;
+      if (!trimmed || !userId) return;
       const mId = uid('m');
-      await setDoc(
-        doc(db, 'groups', groupId, 'messages', mId),
-        stripUndefined({
+      await set(
+        ref(rtdb, `users/${userId}/messages/${mId}`),
+        clean({
           id: mId,
           groupId,
           senderId: userId,
@@ -579,12 +655,12 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
 
     createChatPoll: async (groupId, question, options) => {
       const cleanOpts = options.map((o) => o.trim()).filter(Boolean);
-      if (!question.trim() || cleanOpts.length < 2) return;
       const userId = get().currentUserId;
+      if (!question.trim() || cleanOpts.length < 2 || !userId) return;
       const mId = uid('m');
-      await setDoc(
-        doc(db, 'groups', groupId, 'messages', mId),
-        stripUndefined({
+      await set(
+        ref(rtdb, `users/${userId}/messages/${mId}`),
+        clean({
           id: mId,
           groupId,
           senderId: userId,
@@ -604,42 +680,250 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
     },
 
     votePoll: async (messageId, optionId) => {
+      const userId = get().currentUserId;
       const msg = get().messages.find((m) => m.id === messageId);
       if (!msg || !msg.poll) return;
-      const userId = get().currentUserId;
       const nextPoll = {
         ...msg.poll,
         options: msg.poll.options.map((opt) => {
-          const withoutUser = opt.voterIds.filter((id) => id !== userId);
+          const without = opt.voterIds.filter((id) => id !== userId);
           if (opt.id === optionId) {
-            const alreadyVoted = opt.voterIds.includes(userId);
-            return { ...opt, voterIds: alreadyVoted ? withoutUser : [...withoutUser, userId] };
+            return {
+              ...opt,
+              voterIds: opt.voterIds.includes(userId) ? without : [...without, userId],
+            };
           }
-          return { ...opt, voterIds: withoutUser };
+          return { ...opt, voterIds: without };
         }),
       };
-      await updateDoc(doc(db, 'groups', msg.groupId, 'messages', msg.id), { poll: nextPoll });
+      await set(ref(rtdb, `users/${userId}/messages/${messageId}/poll`), nextPoll);
     },
 
     toggleMessageReaction: async (messageId, emoji) => {
+      const userId = get().currentUserId;
       const msg = get().messages.find((m) => m.id === messageId);
       if (!msg) return;
-      const userId = get().currentUserId;
       const existing = msg.reactions.find((r) => r.emoji === emoji);
-      let nextReactions = msg.reactions;
-      if (!existing) {
-        nextReactions = [...msg.reactions, { emoji, memberIds: [userId] }];
-      } else {
+      let next = msg.reactions;
+      if (!existing) next = [...msg.reactions, { emoji, memberIds: [userId] }];
+      else {
         const has = existing.memberIds.includes(userId);
-        const updatedIds = has
-          ? existing.memberIds.filter((id) => id !== userId)
-          : [...existing.memberIds, userId];
-        nextReactions = updatedIds.length
-          ? msg.reactions.map((r) => (r.emoji === emoji ? { ...r, memberIds: updatedIds } : r))
-          : msg.reactions.filter((r) => r.emoji !== emoji);
+        const ids = has ? existing.memberIds.filter((i) => i !== userId) : [...existing.memberIds, userId];
+        next = ids.length ? msg.reactions.map((r) => (r.emoji === emoji ? { ...r, memberIds: ids } : r)) : msg.reactions.filter((r) => r.emoji !== emoji);
       }
-      await updateDoc(doc(db, 'groups', msg.groupId, 'messages', msg.id), {
-        reactions: nextReactions,
+      await set(ref(rtdb, `users/${userId}/messages/${messageId}/reactions`), next);
+    },
+
+    /** Explicit opt-in Demo Data Seeder for competition judge demos (zero fake data by default). */
+    loadDemoData: async () => {
+      const userId = get().currentUserId;
+      const me = get().userProfile;
+      if (!userId || !me) return;
+      const now = new Date().toISOString();
+
+      const fRohan: Member = { id: 'demo_rohan', name: 'Rohan', email: 'rohan@demo.app', upiId: 'rohan@okhdfcbank', avatarBg: '#2563EB', initials: 'R', createdAt: now };
+      const fSneha: Member = { id: 'demo_sneha', name: 'Sneha', email: 'sneha@demo.app', upiId: 'sneha@ybl', avatarBg: '#DB2777', initials: 'S', createdAt: now };
+      const fPriya: Member = { id: 'demo_priya', name: 'Priya', email: 'priya@demo.app', upiId: 'priya@okicici', avatarBg: '#D97706', initials: 'P', createdAt: now };
+      const fKabir: Member = { id: 'demo_kabir', name: 'Kabir', email: 'kabir@demo.app', upiId: 'kabir@ibl', avatarBg: '#7C3AED', initials: 'K', createdAt: now };
+      const roster = [me, fRohan, fSneha, fPriya, fKabir];
+
+      const gGoa: Group = {
+        id: 'demo_goa',
+        name: 'Goa Trip',
+        type: 'Trip Group',
+        emoji: '✈️',
+        coverPreset: 'goa-beach',
+        ownerId: userId,
+        memberIds: roster.map((m) => m.id),
+        members: roster,
+        budget: 30000,
+        pinned: true,
+        archived: false,
+        simplifyDebts: true,
+        defaultSplitMode: 'percentage',
+        defaultPercentages: { [me.id]: 20, demo_rohan: 20, demo_sneha: 20, demo_priya: 20, demo_kabir: 20 },
+        createdAt: '2026-12-01T09:00:00Z',
+      };
+
+      const gFlat: Group = {
+        id: 'demo_flat',
+        name: 'Flat 402 Crew',
+        type: 'Home & Flat',
+        emoji: '🏠',
+        coverPreset: 'city-flat',
+        ownerId: userId,
+        memberIds: [me.id, 'demo_rohan', 'demo_kabir'],
+        members: [me, fRohan, fKabir],
+        budget: 18000,
+        pinned: false,
+        archived: false,
+        simplifyDebts: true,
+        defaultSplitMode: 'percentage',
+        defaultPercentages: { [me.id]: 40, demo_rohan: 35, demo_kabir: 25 },
+        createdAt: '2026-11-20T09:00:00Z',
+      };
+
+      const expenses: Record<string, Expense> = {
+        demo_exp1: {
+          id: 'demo_exp1',
+          groupId: 'demo_goa',
+          title: 'Flight Tickets',
+          category: 'Travel',
+          originalAmount: 8000,
+          currency: 'INR',
+          exchangeRateUsed: 1,
+          rateSource: 'base',
+          amountInr: 8000,
+          amountPaise: 800000,
+          date: '2026-12-07',
+          createdBy: userId,
+          createdAt: '2026-12-07T08:30:00Z',
+          payers: [{ memberId: me.id, amount: 8000, amountPaise: 800000 }],
+          splitMode: 'equal',
+          splits: roster.map((m) => ({ memberId: m.id, amount: 1600, amountPaise: 160000, percentage: 20 })),
+          recurrence: 'none',
+          comments: [{ id: 'dc1', memberId: 'demo_rohan', text: 'Booked window seats for all of us!', createdAt: '2026-12-07T09:00:00Z' }],
+          reactions: [{ emoji: '🔥', memberIds: [me.id] }],
+        },
+        demo_exp2: {
+          id: 'demo_exp2',
+          groupId: 'demo_goa',
+          title: 'Beach Resort Stay',
+          category: 'Stay & Rent',
+          originalAmount: 6000,
+          currency: 'INR',
+          exchangeRateUsed: 1,
+          rateSource: 'base',
+          amountInr: 6000,
+          amountPaise: 600000,
+          date: '2026-12-07',
+          createdBy: userId,
+          createdAt: '2026-12-07T14:20:00Z',
+          payers: [{ memberId: 'demo_rohan', amount: 6000, amountPaise: 600000 }],
+          splitMode: 'equal',
+          splits: roster.map((m) => ({ memberId: m.id, amount: 1200, amountPaise: 120000, percentage: 20 })),
+          recurrence: 'none',
+          comments: [],
+          reactions: [],
+        },
+        demo_exp3: {
+          id: 'demo_exp3',
+          groupId: 'demo_goa',
+          title: 'Dinner at Beach Shack',
+          category: 'Food & Dining',
+          originalAmount: 2400,
+          currency: 'INR',
+          exchangeRateUsed: 1,
+          rateSource: 'base',
+          amountInr: 2400,
+          amountPaise: 240000,
+          date: '2026-12-08',
+          createdBy: userId,
+          createdAt: '2026-12-08T20:45:00Z',
+          payers: [{ memberId: 'demo_sneha', amount: 2400, amountPaise: 240000 }],
+          splitMode: 'percentage',
+          splits: [
+            { memberId: me.id, amount: 960, amountPaise: 96000, percentage: 40 },
+            { memberId: 'demo_rohan', amount: 720, amountPaise: 72000, percentage: 30 },
+            { memberId: 'demo_sneha', amount: 480, amountPaise: 48000, percentage: 20 },
+            { memberId: 'demo_priya', amount: 240, amountPaise: 24000, percentage: 10 },
+          ],
+          recurrence: 'none',
+          notes: 'Custom percentage split (40% / 30% / 20% / 10%)',
+          comments: [],
+          reactions: [],
+        },
+        demo_exp4: {
+          id: 'demo_exp4',
+          groupId: 'demo_goa',
+          title: 'Scooters & Fuel',
+          category: 'Travel',
+          originalAmount: 4250,
+          currency: 'INR',
+          exchangeRateUsed: 1,
+          rateSource: 'base',
+          amountInr: 4250,
+          amountPaise: 425000,
+          date: '2026-12-08',
+          createdBy: userId,
+          createdAt: '2026-12-08T11:00:00Z',
+          payers: [{ memberId: 'demo_priya', amount: 4250, amountPaise: 425000 }],
+          splitMode: 'equal',
+          splits: roster.map((m) => ({ memberId: m.id, amount: 850, amountPaise: 85000, percentage: 20 })),
+          recurrence: 'none',
+          comments: [],
+          reactions: [],
+        },
+        demo_exp5: {
+          id: 'demo_exp5',
+          groupId: 'demo_flat',
+          title: 'Wi-Fi & Electricity',
+          category: 'Utilities',
+          originalAmount: 3600,
+          currency: 'INR',
+          exchangeRateUsed: 1,
+          rateSource: 'base',
+          amountInr: 3600,
+          amountPaise: 360000,
+          date: '2026-12-05',
+          createdBy: userId,
+          createdAt: '2026-12-05T10:00:00Z',
+          payers: [{ memberId: me.id, amount: 3600, amountPaise: 360000 }],
+          splitMode: 'percentage',
+          splits: [
+            { memberId: me.id, amount: 1440, amountPaise: 144000, percentage: 40 },
+            { memberId: 'demo_rohan', amount: 1260, amountPaise: 126000, percentage: 35 },
+            { memberId: 'demo_kabir', amount: 900, amountPaise: 90000, percentage: 25 },
+          ],
+          recurrence: 'monthly',
+          comments: [],
+          reactions: [],
+        },
+      };
+
+      const messages: Record<string, ChatMessage> = {
+        dm1: { id: 'dm1', groupId: 'demo_goa', senderId: 'demo_rohan', text: 'Dinner at beach side tonight? 🌊', reactions: [], createdAt: '2026-12-08T20:24:00Z' },
+        dm2: { id: 'dm2', groupId: 'demo_goa', senderId: me.id, text: 'Sounds good! 👍', reactions: [], createdAt: '2026-12-08T20:25:00Z' },
+        dm3: {
+          id: 'dm3',
+          groupId: 'demo_goa',
+          senderId: 'demo_sneha',
+          expenseId: 'demo_exp3',
+          reactions: [
+            { emoji: '👍', memberIds: [me.id, 'demo_rohan'] },
+            { emoji: '❤️', memberIds: ['demo_priya'] },
+          ],
+          createdAt: '2026-12-08T20:46:00Z',
+        },
+        dm4: {
+          id: 'dm4',
+          groupId: 'demo_goa',
+          senderId: 'demo_sneha',
+          poll: {
+            question: 'Where shall we eat tomorrow?',
+            endsInLabel: 'Ends in 1h',
+            options: [
+              { id: 'dopt1', label: 'Beach Cafe', voterIds: [me.id, 'demo_rohan', 'demo_sneha'] },
+              { id: 'dopt2', label: 'Local Goan Restaurant', voterIds: ['demo_priya', 'demo_kabir'] },
+            ],
+          },
+          reactions: [],
+          createdAt: '2026-12-08T20:48:00Z',
+        },
+      };
+
+      const activities: Record<string, ActivityEntry> = {
+        da1: { id: 'da1', type: 'expense_added', groupId: 'demo_goa', expenseId: 'demo_exp3', title: 'Dinner at Beach Shack', subtitle: 'Goa Trip · 40/30/20/10% split (₹2,400)', amountDelta: -960, createdBy: userId, createdAt: '2026-12-08T20:45:00Z' },
+        da2: { id: 'da2', type: 'expense_added', groupId: 'demo_goa', expenseId: 'demo_exp1', title: 'Flight Tickets', subtitle: 'Goa Trip · equal split (₹8,000)', amountDelta: 6400, createdBy: userId, createdAt: '2026-12-07T08:30:00Z' },
+        da3: { id: 'da3', type: 'expense_added', groupId: 'demo_flat', expenseId: 'demo_exp5', title: 'Wi-Fi & Electricity', subtitle: 'Flat 402 Crew · 40/35/25% split (₹3,600)', amountDelta: 2160, createdBy: userId, createdAt: '2026-12-05T10:00:00Z' },
+      };
+
+      await update(ref(rtdb, `users/${userId}`), {
+        friends: { demo_rohan: fRohan, demo_sneha: fSneha, demo_priya: fPriya, demo_kabir: fKabir },
+        groups: { demo_goa: gGoa, demo_flat: gFlat },
+        expenses,
+        messages,
+        activities,
       });
     },
 
@@ -650,42 +934,65 @@ export const useSplitlyStore = create<SplitlyState>((set, get) => {
         const userId = get().currentUserId;
         if (!userId) return false;
 
+        const patch: Record<string, unknown> = {};
         if (Array.isArray(parsed.friends)) {
-          for (const f of parsed.friends as Member[]) {
-            if (f.id && f.id !== userId) {
-              await setDoc(doc(db, 'users', userId, 'friends', f.id), stripUndefined(f));
-            }
-          }
+          (parsed.friends as Member[]).forEach((f) => {
+            if (f.id && f.id !== userId) patch[`friends/${f.id}`] = clean(f);
+          });
         }
-        for (const g of parsed.groups as Group[]) {
-          const fixedGroup: Group = stripUndefined({
+        (parsed.groups as Group[]).forEach((g) => {
+          patch[`groups/${g.id}`] = clean({
             ...g,
             ownerId: userId,
-            memberUids: [userId],
             memberIds: Array.from(new Set([userId, ...(g.memberIds ?? [])])),
           });
-          await setDoc(doc(db, 'groups', fixedGroup.id), fixedGroup);
-        }
+        });
         if (Array.isArray(parsed.expenses)) {
-          for (const e of parsed.expenses as Expense[]) {
-            await setDoc(
-              doc(db, 'groups', e.groupId, 'expenses', e.id),
-              stripUndefined({ ...e, createdBy: userId })
-            );
-          }
+          (parsed.expenses as Expense[]).forEach((e) => {
+            patch[`expenses/${e.id}`] = clean({ ...e, createdBy: userId });
+          });
         }
         if (Array.isArray(parsed.settlements)) {
-          for (const s of parsed.settlements as Settlement[]) {
-            await setDoc(
-              doc(db, 'groups', s.groupId, 'settlements', s.id),
-              stripUndefined({ ...s, createdBy: userId })
-            );
-          }
+          (parsed.settlements as Settlement[]).forEach((s) => {
+            patch[`settlements/${s.id}`] = clean({ ...s, createdBy: userId });
+          });
         }
+        await update(ref(rtdb, `users/${userId}`), patch);
         return true;
       } catch {
         return false;
       }
+    },
+
+    importCsvToGroup: async (groupId, rawCsv) => {
+      const parsed = parseCsvExpenses(rawCsv);
+      const grp = get().groups.find((g) => g.id === groupId);
+      const userId = get().currentUserId;
+      if (!grp || !userId || parsed.length === 0) return 0;
+
+      const fx = get().fxRates;
+      for (const row of parsed) {
+        const rate = fx[row.currency] ?? 1;
+        const amountInr = Math.round(row.amount * rate * 100) / 100;
+        const each = Math.round((amountInr / grp.memberIds.length) * 100) / 100;
+        await get().addExpense({
+          groupId,
+          title: row.title,
+          category: row.category,
+          originalAmount: row.amount,
+          currency: row.currency,
+          exchangeRateUsed: rate,
+          rateSource: row.currency === 'INR' ? 'base' : 'cached',
+          amountInr,
+          amountPaise: toPaise(amountInr),
+          date: row.date,
+          payers: [{ memberId: userId, amount: amountInr, amountPaise: toPaise(amountInr) }],
+          splitMode: 'equal',
+          splits: grp.memberIds.map((id) => ({ memberId: id, amount: each, amountPaise: toPaise(each) })),
+          recurrence: 'none',
+        });
+      }
+      return parsed.length;
     },
   };
 });

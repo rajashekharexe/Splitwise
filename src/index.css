@@ -1,9 +1,10 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
-    --brand-primary: #0f9d58;
-    --brand-primary-dark: #0c7e46;
+    --brand-primary: #10b981;
+    --brand-primary-dark: #059669;
     --brand-mint-soft: #eaf8f0;
     --brand-coral: #d93829;
     --brand-coral-soft: #fff1ef;
@@ -20,6 +21,11 @@
     color: var(--text-primary);
   }
 
+  .dark body {
+    background-color: #0b120f;
+    color: #f1f5f9;
+  }
+
   h1, h2, h3, h4, .font-display {
     font-family: 'Outfit', 'DM Sans', sans-serif;
   }
@@ -29,7 +35,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom sleek range slider matching Splitly emerald bars */
 input[type='range'].splitly-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -39,16 +44,27 @@ input[type='range'].splitly-slider {
   outline: none;
 }
 
+.dark input[type='range'].splitly-slider {
+  background: #24342d;
+}
+
 input[type='range'].splitly-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background: #0f9d58;
+  background: #10b981;
   border: 2px solid #ffffff;
-  box-shadow: 0 1px 4px rgba(15, 157, 88, 0.35);
+  box-shadow: 0 1px 4px rgba(16, 185, 129, 0.35);
   cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
 }
 
 @media print {
@@ -57,5 +73,6 @@ input[type='range'].splitly-slider::-webkit-slider-thumb {
   }
   body {
     background: #ffffff !important;
+    color: #111827 !important;
   }
 }

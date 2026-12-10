@@ -6,8 +6,8 @@
 
 **A 100% Free, India-Ready, Real-Time Group Expense Tracker (Web + Android APK)**
 
-[![1st Prize — INVICTUS 2026-27](https://img.shields.io/badge/🏆_1st_Prize-INVICTUS_2026--27_Reverse_Engineering-10B981?style=for-the-badge)](https://splitly-d658b.web.app)
-[![Live Demo](https://img.shields.io/badge/Live_Web_App-splitly--d658b.web.app-059669?style=for-the-badge&logo=firebase&logoColor=white)](https://splitly-d658b.web.app)
+[![1st Prize — INVICTUS 2026-27](https://img.shields.io/badge/🏆_1st_Prize-INVICTUS_2026--27_Reverse_Engineering-10B981?style=for-the-badge)](https://splitlyy.pages.dev)
+[![Live Demo](https://img.shields.io/badge/Live_Web_App-splitlyy.pages.dev-F38020?style=for-the-badge&logo=cloudflarepages&logoColor=white)](https://splitlyy.pages.dev)
 [![Platform](https://img.shields.io/badge/Platform-Web_%2B_Android_APK-161D1A?style=for-the-badge&logo=android&logoColor=10B981)](#android-apk-build)
 [![Tests](https://img.shields.io/badge/Unit_Tests-11%2F11_Passing-10B981?style=for-the-badge&logo=vitest&logoColor=white)](#testing--money-correctness)
 
@@ -68,7 +68,7 @@
 
 ```mermaid
 flowchart LR
-    Web["Web App (Firebase Hosting / Cloudflare Pages)"] --> FBAuth["Firebase Auth (Google / Email / Guest)"]
+    Web["Web App (Cloudflare Pages — splitlyy.pages.dev)"] --> FBAuth["Firebase Auth (Google / Email / Guest)"]
     APK["Android APK (Capacitor 9)"] --> FBAuth
     Web --> RTDB["Firebase Realtime Database (asia-southeast1)"]
     APK --> RTDB
@@ -86,7 +86,7 @@ flowchart LR
 | **Payments & Sharing** | `qrcode.react` (UPI QR), `upi://pay` deep links, `wa.me` WhatsApp share links |
 | **On-Device OCR & FX** | `tesseract.js` (local OCR), `open.er-api.com` (free no-key live FX + cached fallback) |
 | **Mobile Packaging** | Capacitor (`@capacitor/android`) → Native Android APK |
-| **Testing & Hosting** | Vitest (`11/11` money-math unit tests), Firebase Hosting & Cloudflare Pages |
+| **Testing & Hosting** | Vitest (`11/11` money-math unit tests), Cloudflare Pages (`splitlyy.pages.dev`) |
 
 ---
 
@@ -146,10 +146,11 @@ npx vitest run
 ### 3. Production Web Build & Deploy
 ```bash
 npm run build
-# Deploy to Firebase Hosting + RTDB security rules
-npx firebase-tools deploy --only hosting,database
+# Auto-deploys to Cloudflare Pages (https://splitlyy.pages.dev) on push to main
+# Deploy Firebase RTDB security rules:
+npx firebase-tools deploy --only database
 ```
-*(The repository also includes `.nvmrc`, `.node-version`, and `public/_redirects` for zero-config Cloudflare Pages auto-deploys.)*
+*(The repository includes `.nvmrc`, `.node-version`, and `public/_redirects` for zero-config Cloudflare Pages auto-deploys.)*
 
 ### 4. Android APK Build
 Requires **Android SDK** and **JDK 21+**:
